@@ -1,22 +1,34 @@
 """
-ui/chat.py
-Renders the main chat interface — welcome state, message history, and input handling.
+ui/chat.py — Phase 3 Agentic Chat Interface
+
+Renders the main chat interface with LangGraph pipeline integration.
+Uses st.status() for live progress display and renders results
+as tables, charts, or markdown based on the mock scenario type.
 """
 
-import time
+import pandas as pd
 import streamlit as st
 
-
-_MOCK_RESPONSES = [
-    "This is a placeholder response. LLM integration coming in Phase 4.",
-    "I'd normally generate a SQL query for you here — hang tight for Phase 4! 🚀",
-    "Great question! Once the LLM pipeline is wired up, I'll translate that into SQL and run it against your database.",
-]
+from core.graph import app as graph_app
+from mocks.mock_data import MOCK_SCHEMA_CONTEXT, get_mock_data
 
 
-def _get_mock_response(index: int) -> str:
-    """Cycle through mock responses for visual variety."""
-    return _MOCK_RESPONSES[index % len(_MOCK_RESPONSES)]
+def _render_result(scenario_type: str, db_results: list | None, final_response: str):
+    """Render the final response based on the scenario type.
+
+    - table: st.dataframe
+    - chart: st.bar_chart
+    - normal/out_of_scope: st.markdown
+    """
+    st.markdown(final_response)
+
+    if scenario_type == "table" and db_results:
+        df = pd.DataFrame(db_results)
+        st.dataframe(df, width="stretch", hide_index=True)
+
+    elif scenario_type == "chart" and db_results:
+        df = pd.DataFrame(db_results)
+        st.bar_chart(df, x="grade", y="count", width="stretch")
 
 
 def render_chat_interface():
@@ -53,7 +65,14 @@ def render_chat_interface():
     # Display chat history
     for message in st.session_state.messages:
         with st.chat_message(message["role"]):
-            st.markdown(message["content"])
+            if message["role"] == "assistant":
+                _render_result(
+                    scenario_type=message.get("scenario_type", "normal"),
+                    db_results=message.get("db_results"),
+                    final_response=message.get("content", ""),
+                )
+            else:
+                st.markdown(message["content"])
 
     # Chat input
     if prompt := st.chat_input("Ask a question about your data…"):
@@ -62,12 +81,45 @@ def render_chat_interface():
         with st.chat_message("user"):
             st.markdown(prompt)
 
-        # Simulate AI thinking
-        with st.chat_message("assistant"):
-            with st.spinner("Thinking…"):
-                time.sleep(1.5)  # artificial latency to mimic LLM
-            mock_response = _get_mock_response(len(st.session_state.messages))
-            st.markdown(mock_response)
+        # ── Invoke the LangGraph pipeline with live status ──
+        schema_context = st.session_state.get("db_schema_context", MOCK_SCHEMA_CONTEXT)
 
-        # Persist assistant message
-        st.session_state.messages.append({"role": "assistant", "content": mock_response})
+        with st.chat_message("assistant"):
+            with st.status("Processing query...", expanded=True) as status:
+                # Determine scenario for progress messages
+                scenario = get_mock_data(prompt)
+
+                st.write("🛡️ Running guardrail check...")
+                st.write("📝 Planning query...")
+                if scenario.get("is_in_scope"):
+                    st.write("🔍 Analyzing schema & generating SQL...")
+                    st.write("✅ Validating SQL safety...")
+                    st.write("⚡ Executing query...")
+                else:
+                    st.write("🚫 Query is out of scope — skipping SQL generation.")
+
+                st.write("🗣️ Formatting response...")
+
+                # Actually invoke the graph
+                result = graph_app.invoke({
+                    "user_query": prompt,
+                    "db_schema_context": schema_context,
+                })
+
+                status.update(label="✅ Query processed!", state="complete", expanded=False)
+
+            # Extract results
+            final_response = result.get("final_response", "No response generated.")
+            scenario_type = result.get("scenario_type", "normal")
+            db_results = result.get("db_results")
+
+            # Render the appropriate output
+            _render_result(scenario_type, db_results, final_response)
+
+        # Persist assistant message with metadata for replay
+        st.session_state.messages.append({
+            "role": "assistant",
+            "content": final_response,
+            "scenario_type": scenario_type,
+            "db_results": db_results,
+        })

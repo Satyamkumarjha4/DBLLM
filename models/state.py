@@ -1,0 +1,50 @@
+"""
+models/state.py — LangGraph State Definition
+
+Defines the TypedDict that represents the shared state flowing through
+every node in the Text-to-SQL LangGraph pipeline.
+
+Phase 3 additions: is_in_scope, scenario_type for guardrail routing.
+"""
+
+from typing import Any, NotRequired, TypedDict
+
+
+class GraphState(TypedDict):
+    """Shared state for the DBLLM LangGraph pipeline.
+
+    Each node reads from and writes to specific keys in this state dict.
+    LangGraph manages the merging of partial updates returned by each node.
+
+    Fields marked ``NotRequired`` are populated during pipeline execution and
+    need not be present when the graph is first invoked.
+
+    Attributes:
+        user_query:        The original natural-language question from the user.
+        db_schema_context: Extracted database schema (tables, columns, types,
+                           keys, sample rows, descriptions).
+        is_in_scope:       Result of the guardrail gate (True = DB-related query).
+        scenario_type:     Type of scenario detected by guardrail (normal, table,
+                           chart, out_of_scope).
+        planner_output:    Output from the Planner node — relevant tables,
+                           reasoning, and optional join clauses.
+        generated_sql:     The SQL query produced by the Analyst node.
+        is_sql_valid:      Result of the validation gate (True = safe to execute).
+        db_results:        Rows returned from executing the SQL query.
+        final_response:    Human-readable answer produced by the Speaker node.
+        error:             Error message propagated through the pipeline, if any.
+    """
+
+    # ── Required at invocation ──
+    user_query: str
+    db_schema_context: dict[str, Any]
+
+    # ── Populated during pipeline execution ──
+    is_in_scope: NotRequired[bool]
+    scenario_type: NotRequired[str]
+    planner_output: NotRequired[dict[str, Any]]
+    generated_sql: NotRequired[str]
+    is_sql_valid: NotRequired[bool]
+    db_results: NotRequired[list[dict[str, Any]]]
+    final_response: NotRequired[str]
+    error: NotRequired[str]

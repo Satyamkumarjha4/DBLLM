@@ -1,10 +1,14 @@
 """
-models/state.py — LangGraph State Definition
+models/state.py — LangGraph State Definition (Phase 5 Refactor)
 
 Defines the TypedDict that represents the shared state flowing through
 every node in the Text-to-SQL LangGraph pipeline.
 
-Phase 3 additions: is_in_scope, scenario_type for guardrail routing.
+Phase 5 additions:
+  • ``schema_summary`` — compact, one-liner description of all tables.
+    Injected into Guardrail and Planner nodes to avoid token overflow.
+  • ``db_schema_context`` — full schema (columns, types, sample rows).
+    Injected into the Analyst ONLY for the tables the Planner identified.
 """
 
 from typing import Any, NotRequired, TypedDict
@@ -21,8 +25,11 @@ class GraphState(TypedDict):
 
     Attributes:
         user_query:        The original natural-language question from the user.
-        db_schema_context: Extracted database schema (tables, columns, types,
-                           keys, sample rows, descriptions).
+        db_schema_context: Full extracted database schema (tables, columns,
+                           types, keys, sample rows, descriptions).
+        schema_summary:    Lightweight, one-liner summary of the schema.
+                           Used by Guardrail and Planner to avoid token overflow.
+        connection_uri:    SQLAlchemy connection URI for the connected database.
         is_in_scope:       Result of the guardrail gate (True = DB-related query).
         scenario_type:     Type of scenario detected by guardrail (normal, table,
                            chart, out_of_scope).
@@ -38,6 +45,8 @@ class GraphState(TypedDict):
     # ── Required at invocation ──
     user_query: str
     db_schema_context: dict[str, Any]
+    schema_summary: str               # lightweight context for guardrail/planner
+    connection_uri: str
 
     # ── Populated during pipeline execution ──
     is_in_scope: NotRequired[bool]

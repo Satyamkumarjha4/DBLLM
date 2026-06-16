@@ -1,44 +1,126 @@
 """
-tools/analyst_read_tools.py — SQL Validation & Mock Execution (READ Operations)
+tools/analyst_read_tools.py — AST SQL Validation & Real Execution (READ Operations)
 
 Contains:
-  • validate_sql_syntax  — Mock safety-gate (blocks DROP/DELETE/UPDATE)
-  • execute_mock_query   — Returns a dummy result set for testing
+  • validate_sql_syntax  — AST-level safety gate using sqlglot.
+  • execute_sql_query    — Real SQLAlchemy execution against a live database.
 
-Migrated from tools/db_tools.py during Phase 3 directory flattening.
+Phase 5 refactor (Task 4):
+  • Replaced brittle string-splitting validation with sqlglot.parse().
+  • The validator walks the full AST to detect mutation tokens at any nesting
+    depth: DROP, DELETE, UPDATE, INSERT, ALTER, CREATE, TRUNCATE, EXECUTE.
+  • Any query that fails to parse OR contains mutation nodes is rejected.
 """
 
+from __future__ import annotations
+
+import logging
 from typing import Any
 
+import sqlglot
+import sqlglot.expressions as exp
+from sqlalchemy import create_engine, text
 
-# ─────────────────────────────────────────────────────────────────────
-# Mock Validation & Execution Tools
-# ─────────────────────────────────────────────────────────────────────
-_DANGEROUS_KEYWORDS: set[str] = {"DROP", "DELETE", "UPDATE"}
+logger = logging.getLogger(__name__)
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# Mutation AST node types — any of these in the parse tree = REJECT
+# ─────────────────────────────────────────────────────────────────────────────
+_MUTATION_EXPRESSION_TYPES: tuple[type[exp.Expression], ...] = (
+    exp.Drop,
+    exp.Delete,
+    exp.Update,
+    exp.Insert,
+    exp.Alter,          # covers ALTER TABLE, ALTER COLUMN, etc.
+    exp.Create,
+    exp.TruncateTable,
+    exp.Command,        # catches EXECUTE / raw command statements
+    exp.Execute,        # explicit EXECUTE statement
+)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# SQL Validation — AST level
+# ─────────────────────────────────────────────────────────────────────────────
 def validate_sql_syntax(sql_query: str) -> bool:
-    """Validate a SQL query for dangerous operations.
+    """Validate a SQL query using AST-level analysis via sqlglot.
 
-    Returns False (invalid) if the query contains DROP, DELETE, or UPDATE.
-    Returns True (valid) otherwise.
+    Validation steps:
+      1. Parse the query with sqlglot.  A parse failure means the SQL is
+         syntactically invalid → reject.
+      2. Walk the AST and check every expression node against the set of
+         known mutation operations.  Any match → reject, regardless of
+         nesting depth (e.g. a DROP inside a CTE or subquery is still caught).
+      3. Ensure at least one statement was successfully parsed (non-empty input).
 
-    Note:
-        This is a simplified mock validator for Phase 2/3.
-        Phase 4+ will layer a proper SQL parser on top.
+    Args:
+        sql_query: Raw SQL string to validate.
+
+    Returns:
+        ``True`` if the query is syntactically valid AND mutation-free.
+        ``False`` otherwise.
     """
-    tokens: list[str] = sql_query.upper().split()
-    return not any(token in _DANGEROUS_KEYWORDS for token in tokens)
+    if not sql_query or not sql_query.strip():
+        logger.warning("validate_sql_syntax: empty query — rejecting.")
+        return False
+
+    # ── Step 1: Parse ──
+    try:
+        statements = sqlglot.parse(sql_query, error_level=sqlglot.ErrorLevel.RAISE)
+    except sqlglot.errors.ParseError as parse_exc:
+        logger.warning("validate_sql_syntax: parse error — %s", parse_exc)
+        return False
+
+    if not statements:
+        logger.warning("validate_sql_syntax: no statements parsed — rejecting.")
+        return False
+
+    # ── Step 2: Walk every AST node across all statements ──
+    for statement in statements:
+        if statement is None:
+            continue
+        for node in statement.walk():
+            if isinstance(node, _MUTATION_EXPRESSION_TYPES):
+                logger.warning(
+                    "validate_sql_syntax: mutation node detected — %s [%s] — REJECTING.",
+                    type(node).__name__,
+                    node,
+                )
+                return False
+
+    logger.debug("validate_sql_syntax: query passed AST validation.")
+    return True
 
 
-def execute_mock_query(sql_query: str, mock_results: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
-    """Execute a mock query and return the provided mock results.
+# ─────────────────────────────────────────────────────────────────────────────
+# Real SQL Execution
+# ─────────────────────────────────────────────────────────────────────────────
+def execute_sql_query(sql_query: str, uri: str) -> list[dict[str, Any]]:
+    """Execute a SELECT query against a live database and return rows as dicts.
 
-    If mock_results is provided (from the scenario), returns those directly.
-    Otherwise falls back to a single-row dummy result.
+    Uses SQLAlchemy's ``text()`` for safe parameterised execution.
+    Wraps the call in a try/except so errors propagate as a dict
+    with an ``"error"`` key — the graph catches this gracefully.
 
-    This will be replaced with real SQLAlchemy execution in Phase 4.
+    Args:
+        sql_query: The raw SQL SELECT statement to execute.
+        uri:       SQLAlchemy-compatible connection URI.
+
+    Returns:
+        A list of row dicts on success, or a single-element list
+        containing ``{"error": "<message>"}`` on failure.
     """
-    if mock_results is not None:
-        return mock_results
-    return [{"mock_row": 1}]
+    try:
+        engine = create_engine(uri, echo=False)
+        with engine.connect() as conn:
+            result = conn.execute(text(sql_query))
+            rows: list[dict[str, Any]] = [
+                dict(row._mapping) for row in result
+            ]
+        engine.dispose()
+        logger.info("execute_sql_query: returned %d rows.", len(rows))
+        return rows
+    except Exception as exc:
+        logger.error("execute_sql_query failed: %s", exc)
+        return [{"error": str(exc)}]

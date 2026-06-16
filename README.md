@@ -1,49 +1,241 @@
-# DBLLM: Conversational Text-to-SQL Assistant (MVP)
+# 💬 DBLLM
 
-## 📖 Project Overview
-DBLLM is an advanced, LLM-powered tool designed to translate natural language into accurate SQL queries. For the MVP phase, this system is strictly **read-only** and supports SQL databases (PostgreSQL and MySQL). It allows users to connect to their database, securely analyzes the schema, and answers natural language questions by planning, generating, validating, and executing SQL queries.
+**Talk to your database in plain English.**
 
-The pipeline utilizes **LangGraph** to manage state across three specialized agent roles (Planner, Analyst, Speaker) and features strict routing, human-in-the-loop (HITL) approvals, and continuous observability via Langfuse.
-
----
-
-## 🏗️ System Architecture
-
-The system is built on a sequential node-based architecture:
-1. **Initialization Phase:** Securely extracts table schemas, constraints, and 2-3 generalized sample rows to generate a privacy-safe, one-liner description for each table. 
-2. **The Planner Node:** Receives the user's query and the lightweight table descriptions. Outputs a strict `Pydantic` JSON plan detailing which tables to use, required joins, and filtering conditions.
-3. **The Analyst Node (Tool Loop):** A tool-calling agent that generates the SQL, passes it through a strict **Validation Edge**, executes the query against the database, and formats the output (raw data, tables, or charting structures).
-4. **The Speaker Node:** Takes the raw tool outputs and translates them into a conversational, human-readable response using `Pydantic` structured outputs.
-
-### 🛡️ Guardrails & Middleware
-* **Scope Checker:** Prevents off-topic queries.
-* **Human-in-the-Loop (HITL):** Pauses the graph for user approval/editing before executing SQL or when resolving table ambiguities.
-* **Summarization:** Compresses tool-calling history to maintain context limits and reduce costs during follow-up questions.
-* **Validation Layer:** Enforces read-only (`SELECT`) operations and checks SQL syntax before execution.
+[![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![Streamlit](https://img.shields.io/badge/Streamlit-1.58-FF4B4B?logo=streamlit&logoColor=white)](https://streamlit.io/)
+[![LangGraph](https://img.shields.io/badge/LangGraph-1.2-1C3C3C?logo=langchain&logoColor=white)](https://langchain-ai.github.io/langgraph/)
+[![Groq](https://img.shields.io/badge/Groq-LLM-F55036?logo=groq&logoColor=white)](https://groq.com/)
+[![Langfuse](https://img.shields.io/badge/Langfuse-Tracing-1E40AF?logo=data:image/svg+xml;base64,&logoColor=white)](https://langfuse.com/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
 ---
 
-## 🛠️ Tech Stack
-* **Frontend:** Streamlit
-* **Orchestration:** LangChain, LangGraph (LCEL)
-* **LLM Provider:** Groq (Utilizing Qwen-based models, e.g., Qwen 32B)
-* **Observability:** Langfuse
-* **Database Driver:** SQLAlchemy
-* **Data Validation:** Pydantic (Output parsing), TypedDict (Graph State)
+## 📖 Overview
+
+DBLLM is an LLM-powered **Text-to-SQL conversational assistant** that lets users connect to a **PostgreSQL** or **MySQL** database and ask questions in natural language. The system translates those questions into SQL queries, executes them against the live database, and returns human-readable responses — complete with tables, charts, and conversational explanations.
+
+The pipeline is orchestrated as a **LangGraph state-machine** with 6 specialized nodes and 2 conditional routing gates. Every query is scope-checked by the **Guardrail**, planned by the **Planner**, translated to SQL by the **Analyst**, safety-validated by the **Validator**, executed by the **Executor**, and summarized by the **Speaker**.
+
+All LLM calls are powered by **Groq** (via `langchain-groq`) and fully traced by **Langfuse** for production observability.
+
+> **MVP Scope:** Read-only (`SELECT`) operations only. Write operations (INSERT/UPDATE/DELETE) are blocked by the validation layer.
+
+---
+
+## ✨ Key Features
+
+- 🗣️ **Natural Language Querying** — Ask questions like _"Show me all projects"_ and get instant SQL-backed answers
+- 🔗 **LangGraph Agentic Pipeline** — 6-node directed state graph with deterministic routing and state management
+- 🤖 **LLM-Driven Nodes** — Guardrail, Planner, Analyst, and Speaker are all powered by Groq LLM with persona-based temperature tuning
+- 🛡️ **Guardrail Scope-Checking** — Out-of-scope queries (e.g., _"What is the weather?"_) are caught by the LLM and rejected before SQL generation
+- ✅ **SQL Validation Gate** — Read-only enforcement blocks `DROP`, `DELETE`, `UPDATE`, `ALTER`, `TRUNCATE`, `CREATE`, and `INSERT` operations
+- 📐 **Structured Pydantic Outputs** — `PlannerOutput` and `SpeakerOutput` schemas enforce contract-driven LLM responses
+- 🔌 **Real Database Execution** — SQLAlchemy-based query execution against live PostgreSQL/MySQL databases
+- 📊 **Tabular + Chart Rendering** — Results displayed as `st.dataframe` tables, `st.bar_chart` visualizations, or markdown
+- 📡 **Langfuse Observability** — Full pipeline tracing via Langfuse v3 SDK with session grouping and tag-based filtering
+- 🧠 **LLM-Generated Schema Descriptions** — Table descriptions are auto-generated by the LLM during schema extraction
+- 🎨 **Premium UI** — Custom-styled Streamlit interface with glassmorphic design, gradient themes, and live progress indicators
+
+---
+
+## 🏗️ Architecture Overview
+
+DBLLM uses a **6-node LangGraph pipeline** with 2 conditional routing gates:
+
+```
+START → Guardrail →(in_scope)→ Planner → Analyst → Validator →(valid)→ Executor → Speaker → END
+              │                                         │
+              └──(out_of_scope)→ Speaker → END          └──(invalid)→ Speaker → END
+```
+
+| Node | Role | LLM? |
+|------|------|------|
+| **Guardrail** | Scope-checks the user query — routes to Planner (in-scope) or Speaker (out-of-scope) | ✅ Groq (temp=0.0) |
+| **Planner** | Identifies relevant tables, reasoning, and required JOIN clauses | ✅ Groq (temp=0.0) |
+| **Analyst** | Generates the SQL query from the planner's output and schema context | ✅ Groq (temp=0.0) |
+| **Validator** | Safety gate — blocks dangerous SQL (DROP/DELETE/UPDATE/ALTER/TRUNCATE/CREATE/INSERT) | ❌ Deterministic |
+| **Executor** | Runs the validated SQL against the live database via SQLAlchemy | ❌ SQLAlchemy |
+| **Speaker** | Produces a conversational, human-readable final response | ✅ Groq (temp=0.4) |
+
+> For full technical details, see [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ---
 
 ## 📂 Directory Structure
 
-```text
-dbllm-mvp/
-├── ui/                  # Streamlit frontend, chat interface, and UI components
-├── core/                # Core LangGraph setup, graph edges, and main pipeline logic
-├── tools/               # DB connection, schema extraction, SQL execution, formatting
-├── middleware/          # HITL, summarization, and scope-checking logic
-├── models/              # Pydantic schemas (Planner/Speaker) & TypedDict (Graph State)
-├── config/              # Environment variables, Langfuse setup, DB config utilities
-├── mocks/               # Mock JSON responses to simulate LLM/Database outputs
-├── main.py              # Application entry point
-├── requirements.txt     # Python dependencies
-└── README.md            # Project documentation
+```
+DBLLM/
+├── main.py                          # App entry point (initializes Langfuse + Streamlit)
+├── pyproject.toml                   # Project metadata & dependencies
+├── requirements.txt                 # Pip-compatible lockfile
+├── .env.example                     # Environment variable template
+├── .gitignore                       # Git ignore rules
+├── README.md                        # Project documentation (this file)
+├── ARCHITECTURE.md                  # Detailed system architecture
+├── MODELS.md                        # LLM model registry
+├── ProjectPhases.md                 # Development phase tracker
+├── config/
+│   ├── __init__.py                  # Exports config functions
+│   ├── llm_config.py                # ChatGroq client factory (persona-based)
+│   └── observability.py             # Langfuse v3 singleton init & callback handler
+├── core/
+│   ├── __init__.py                  # Exports app, build_graph
+│   ├── graph.py                     # LangGraph pipeline assembly & routing
+│   ├── nodes/
+│   │   ├── __init__.py              # Exports all 6 node functions
+│   │   ├── guardrail.py             # LLM scope-checking node
+│   │   ├── planner.py               # LLM table planning node (structured output)
+│   │   ├── analyst.py               # LLM SQL generation node
+│   │   ├── validate.py              # Deterministic SQL safety validation
+│   │   ├── execute.py               # Real SQLAlchemy query execution
+│   │   └── speaker.py               # LLM response formatting (structured output)
+│   └── prompts/
+│       ├── __init__.py              # Prompt package exports
+│       ├── init_prompts.py          # Table description generation prompt
+│       ├── guardrail_prompts.py     # Scope classification prompt
+│       ├── planner_prompts.py       # Table planning prompt
+│       ├── analyst_prompts.py       # SQL generation prompt (READ-only enforced)
+│       └── speaker_prompts.py       # Response & error formatting prompts
+├── middleware/
+│   └── __init__.py                  # Reserved for HITL, summarization
+├── mocks/
+│   ├── __init__.py                  # Exports mock data & scenarios
+│   └── mock_data.py                 # Legacy mock data (Phase 3 reference)
+├── models/
+│   ├── __init__.py                  # Exports PlannerOutput, SpeakerOutput, GraphState
+│   ├── schemas.py                   # Pydantic models for LLM structured outputs
+│   └── state.py                     # GraphState TypedDict (includes connection_uri)
+├── tools/
+│   ├── __init__.py                  # Exports core tool functions
+│   ├── init_tools.py                # SQLAlchemy schema extraction + LLM descriptions
+│   ├── analyst_read_tools.py        # SQL validation & real SQL execution
+│   ├── analyst_create_tools.py      # INSERT tools (placeholder)
+│   ├── analyst_update_tools.py      # UPDATE tools (placeholder)
+│   ├── analyst_delete_tools.py      # DELETE tools (placeholder)
+│   ├── planner_tools.py             # Schema summarization stubs
+│   └── speaker_tools.py             # Response formatting stubs
+└── ui/
+    ├── __init__.py                  # UI package
+    ├── chat.py                      # Chat interface with Langfuse-traced graph invocation
+    ├── sidebar.py                   # DB connection form with real schema extraction
+    └── styles.py                    # Custom CSS (glassmorphic, gradient themes)
+```
+
+---
+
+## 🚀 Getting Started
+
+### Prerequisites
+
+- Python 3.12+
+- [uv](https://docs.astral.sh/uv/) package manager
+- A [Groq API key](https://console.groq.com/) (free tier available)
+- _(Optional)_ [Langfuse Cloud](https://langfuse.com/cloud) account for tracing
+
+### Installation
+
+```bash
+# 1. Clone the repository
+git clone https://github.com/Satyamkumarjha4/DBLLM.git
+cd DBLLM
+
+# 2. Install uv (if not already installed)
+curl -LsSf https://astral.sh/uv/install.sh | sh
+
+# 3. Create virtual environment & activate
+uv venv && source .venv/bin/activate
+
+# 4. Install dependencies
+uv sync
+
+# 5. Configure environment variables
+cp .env.example .env
+# Edit .env and fill in your API keys (see Environment Variables section)
+
+# 6. Run the application
+streamlit run main.py
+```
+
+---
+
+## 💡 How to Use
+
+### Connecting a Database
+
+1. Open the **sidebar** (left panel)
+2. Choose your **Database Engine** — PostgreSQL or MySQL
+3. Select **Input Mode** — paste a Connection String (URI) or fill in Individual Fields (host, port, user, password, database name)
+4. Click **⚡ Connect**
+5. Wait for schema extraction — the system introspects all tables, extracts columns/keys/samples, and generates LLM-powered descriptions
+
+### Chatting
+
+Once connected, type natural language questions in the chat input:
+
+| Try This | What Happens |
+|----------|-------------|
+| _"What all tables are there?"_ | Lists all tables in the database |
+| _"Show me data for the Project table"_ | Retrieves and displays rows from the projects table |
+| _"Which projects are related to ML?"_ | Filters projects matching ML keywords |
+| _"What is the weather?"_ | Out-of-scope → guardrail rejects politely |
+
+The system displays real-time progress indicators as each pipeline node executes:
+🛡️ Guardrail → 📝 Planner → 🔍 Analyst → ✅ Validator → ⚡ Executor → 🗣️ Speaker
+
+### Out-of-Scope Queries
+
+Questions unrelated to the connected database (e.g., _"What is the capital of France?"_) are intercepted by the **Guardrail node** (LLM-powered scope classification) and rejected with a polite message — no SQL is generated or executed.
+
+---
+
+## 🔐 Environment Variables
+
+Create a `.env` file from the template:
+
+```bash
+cp .env.example .env
+```
+
+| Variable | Description | Required |
+|----------|-------------|----------|
+| `GROQ_API_KEY` | API key for the Groq LLM provider | ✅ Yes |
+| `GROQ_MODEL_NAME` | Groq model name (default: `llama-3.3-70b-versatile`) | ❌ Optional |
+| `LANGFUSE_PUBLIC_KEY` | Langfuse public key for tracing | ❌ Optional (tracing disabled if missing) |
+| `LANGFUSE_SECRET_KEY` | Langfuse secret key for tracing | ❌ Optional (tracing disabled if missing) |
+| `LANGFUSE_BASE_URL` | Langfuse host URL (default: `https://us.cloud.langfuse.com`) | ❌ Optional |
+| `DATABASE_URL` | Default database URL for testing | ❌ Optional |
+
+> **Note:** The app is fully functional without Langfuse credentials — tracing is gracefully disabled.
+
+---
+
+## 📡 Observability
+
+DBLLM integrates with **Langfuse** (v3 SDK) for full pipeline observability:
+
+- **One trace per query** — All 6 nodes appear as nested spans in a single trace
+- **Session grouping** — Conversation turns are grouped by `session_id` in the Langfuse Sessions view
+- **Tag filtering** — Traces tagged with `["dbllm", "text-to-sql"]` for dashboard filtering
+- **Automatic capture** — Model name, token usage, input/output, and latencies captured automatically via the LangChain callback handler
+- **Graceful fallback** — Pipeline runs normally without Langfuse credentials
+
+---
+
+## 🗺️ Roadmap
+
+| Phase | Status | Description |
+|-------|--------|-------------|
+| Phase 1 | ✅ Complete | Project setup, directory structure, Streamlit UI foundation |
+| Phase 2 | ✅ Complete | Pydantic/TypedDict models, SQLAlchemy tools, mock data |
+| Phase 3 | ✅ Complete | LangGraph pipeline assembly, mock flow, agentic UI |
+| Phase 4 | ✅ Complete | Real LLM integration (Groq), Langfuse v3 tracing, live DB execution, prompt management |
+| Phase 5 | ⬜ Pending | Testing, prompt refinement, HITL middleware, production hardening |
+
+> See [ProjectPhases.md](ProjectPhases.md) for the full task breakdown.
+
+---
+
+## 📄 License
+
+This project is licensed under the [MIT License](https://opensource.org/licenses/MIT).

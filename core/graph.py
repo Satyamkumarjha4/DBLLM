@@ -1,5 +1,5 @@
 """
-core/graph.py — LangGraph Pipeline Assembly (Phase 3)
+core/graph.py — LangGraph Pipeline Assembly (Phase 4)
 
 Assembles the Text-to-SQL pipeline as a directed state graph with
 an early guardrail gate:

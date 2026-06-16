@@ -1,37 +1,90 @@
 """
-ui/chat.py — Phase 3 Agentic Chat Interface
+ui/chat.py — Phase 5 Chat Interface (SQLite Memory + Dynamic Context)
 
-Renders the main chat interface with LangGraph pipeline integration.
-Uses st.status() for live progress display and renders results
-as tables, charts, or markdown based on the mock scenario type.
+Phase 5 refactors:
+  1. Chat history is read/written via ``models.chat_memory`` (SQLite) instead
+     of purely relying on ``st.session_state.messages``.
+  2. CRITICAL: Raw ``db_results`` are NEVER stored or re-rendered from history.
+     Only the user query, the LLM's final markdown, and a compact table preview
+     (≤ 10 rows) are persisted, eliminating Streamlit UI freeze.
+  3. ``schema_summary`` is passed to ``graph_app.invoke()`` so the Guardrail
+     and Planner nodes receive the lightweight context (Task 3).
+
+Langfuse tracing:
+  • Passes the CallbackHandler at the graph.invoke() level so the entire
+    pipeline (all LLM calls in all nodes) is captured as a single trace.
+  • Sets trace metadata (session_id, user_id, tags) for filtering in the
+    Langfuse dashboard.
 """
+
+from __future__ import annotations
+
+import uuid
 
 import pandas as pd
 import streamlit as st
 
+from config.observability import get_langfuse_handler
 from core.graph import app as graph_app
-from mocks.mock_data import MOCK_SCHEMA_CONTEXT, get_mock_data
+from models.chat_memory import init_chat_db, load_messages, save_message
 
 
-def _render_result(scenario_type: str, db_results: list | None, final_response: str):
+# ─────────────────────────────────────────────────────────────────────────────
+# Rendering helpers
+# ─────────────────────────────────────────────────────────────────────────────
+def _render_result(
+    scenario_type: str,
+    final_response: str,
+    table_preview: list | None = None,
+) -> None:
     """Render the final response based on the scenario type.
 
-    - table: st.dataframe
-    - chart: st.bar_chart
-    - normal/out_of_scope: st.markdown
+    Args:
+        scenario_type:  Pipeline scenario (table/chart/normal/out_of_scope).
+        final_response: LLM markdown response text.
+        table_preview:  Compact row list (≤ 10 rows) — used for re-rendering
+                        history WITHOUT the full raw db_results blob.
     """
     st.markdown(final_response)
 
-    if scenario_type == "table" and db_results:
-        df = pd.DataFrame(db_results)
-        st.dataframe(df, width="stretch", hide_index=True)
+    if table_preview:
+        df = pd.DataFrame(table_preview)
 
-    elif scenario_type == "chart" and db_results:
-        df = pd.DataFrame(db_results)
-        st.bar_chart(df, x="grade", y="count", width="stretch")
+        if scenario_type == "table":
+            st.dataframe(df, use_container_width=True, hide_index=True)
+
+        elif scenario_type == "chart":
+            if "grade" in df.columns and "count" in df.columns:
+                st.bar_chart(df, x="grade", y="count", use_container_width=True)
+            else:
+                st.dataframe(df, use_container_width=True, hide_index=True)
 
 
-def render_chat_interface():
+def _render_history(session_id: str) -> None:
+    """Load and render all persisted messages for this session.
+
+    Uses the SQLite-backed ``load_messages`` so the in-memory
+    session_state list is NOT the source of truth for re-rendering.
+    Only the compact ``table_preview`` (≤ 10 rows) is re-rendered —
+    NOT the full raw ``db_results`` array.
+    """
+    messages = load_messages(session_id)
+    for msg in messages:
+        with st.chat_message(msg["role"]):
+            if msg["role"] == "assistant":
+                _render_result(
+                    scenario_type=msg.get("scenario_type", "normal"),
+                    final_response=msg.get("content", ""),
+                    table_preview=msg.get("table_preview"),
+                )
+            else:
+                st.markdown(msg["content"])
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Main render function
+# ─────────────────────────────────────────────────────────────────────────────
+def render_chat_interface() -> None:
     """Render either the welcome empty-state or the active chat interface."""
 
     # ── Header ──
@@ -57,69 +110,95 @@ def render_chat_interface():
             "</div>",
             unsafe_allow_html=True,
         )
-        # Disabled chat input as a visual cue
         st.chat_input("Connect a database to start chatting…", disabled=True)
         return
 
-    # ── Connected → full chat ──
-    # Display chat history
-    for message in st.session_state.messages:
-        with st.chat_message(message["role"]):
-            if message["role"] == "assistant":
-                _render_result(
-                    scenario_type=message.get("scenario_type", "normal"),
-                    db_results=message.get("db_results"),
-                    final_response=message.get("content", ""),
-                )
-            else:
-                st.markdown(message["content"])
+    # ── Ensure stable session identifiers ──
+    if "langfuse_session_id" not in st.session_state:
+        st.session_state.langfuse_session_id = str(uuid.uuid4())
 
-    # Chat input
+    if "chat_session_id" not in st.session_state:
+        # Fallback: if sidebar didn't set it (e.g. page reload), use langfuse id
+        init_chat_db()
+        st.session_state.chat_session_id = st.session_state.langfuse_session_id
+
+    chat_session_id: str = st.session_state.chat_session_id
+
+    # ── Connected → render persisted chat history (no raw blobs) ──
+    _render_history(chat_session_id)
+
+    # ── Chat input ──
     if prompt := st.chat_input("Ask a question about your data…"):
-        # Append & display user message
-        st.session_state.messages.append({"role": "user", "content": prompt})
+
+        # ── Display & persist user message ──
         with st.chat_message("user"):
             st.markdown(prompt)
+        save_message(
+            session_id=chat_session_id,
+            role="user",
+            content=prompt,
+        )
+
+        # ── Retrieve context from session state ──
+        schema_context = st.session_state.get("db_schema_context", {})
+        schema_summary = st.session_state.get("schema_summary", "")
+        connection_uri = st.session_state.get("connection_uri", "")
 
         # ── Invoke the LangGraph pipeline with live status ──
-        schema_context = st.session_state.get("db_schema_context", MOCK_SCHEMA_CONTEXT)
-
         with st.chat_message("assistant"):
             with st.status("Processing query...", expanded=True) as status:
-                # Determine scenario for progress messages
-                scenario = get_mock_data(prompt)
-
                 st.write("🛡️ Running guardrail check...")
                 st.write("📝 Planning query...")
-                if scenario.get("is_in_scope"):
-                    st.write("🔍 Analyzing schema & generating SQL...")
-                    st.write("✅ Validating SQL safety...")
-                    st.write("⚡ Executing query...")
-                else:
-                    st.write("🚫 Query is out of scope — skipping SQL generation.")
-
+                st.write("🔍 Analyzing schema & generating SQL...")
+                st.write("✅ Validating SQL safety...")
+                st.write("⚡ Executing query...")
                 st.write("🗣️ Formatting response...")
 
-                # Actually invoke the graph
-                result = graph_app.invoke({
-                    "user_query": prompt,
-                    "db_schema_context": schema_context,
-                })
+                # ── Build LangGraph config with Langfuse callbacks + metadata ──
+                graph_config: dict = {}
+                langfuse_handler = get_langfuse_handler()
+                if langfuse_handler:
+                    graph_config = {
+                        "callbacks": [langfuse_handler],
+                        "run_name": "dbllm-query",
+                        "metadata": {
+                            "langfuse_session_id": st.session_state.langfuse_session_id,
+                            "langfuse_tags": ["dbllm", "text-to-sql"],
+                        },
+                    }
+
+                # Invoke the graph — schema_summary enables dynamic context injection
+                result = graph_app.invoke(
+                    {
+                        "user_query": prompt,
+                        "db_schema_context": schema_context,
+                        "schema_summary": schema_summary,   # Task 3
+                        "connection_uri": connection_uri,
+                    },
+                    config=graph_config,
+                )
 
                 status.update(label="✅ Query processed!", state="complete", expanded=False)
 
-            # Extract results
-            final_response = result.get("final_response", "No response generated.")
-            scenario_type = result.get("scenario_type", "normal")
-            db_results = result.get("db_results")
+            # ── Extract results ──
+            final_response: str = result.get("final_response", "No response generated.")
+            scenario_type: str = result.get("scenario_type", "normal")
+            db_results: list | None = result.get("db_results")
 
-            # Render the appropriate output
-            _render_result(scenario_type, db_results, final_response)
+            # Build a compact preview (≤ 10 rows) for rendering & storage.
+            # NEVER pass the full db_results blob to the renderer or persistence layer.
+            table_preview: list | None = (
+                db_results[:10] if db_results else None
+            )
 
-        # Persist assistant message with metadata for replay
-        st.session_state.messages.append({
-            "role": "assistant",
-            "content": final_response,
-            "scenario_type": scenario_type,
-            "db_results": db_results,
-        })
+            # ── Render the current response ──
+            _render_result(scenario_type, final_response, table_preview)
+
+        # ── Persist assistant message (compact preview only, NOT full db_results) ──
+        save_message(
+            session_id=chat_session_id,
+            role="assistant",
+            content=final_response,
+            scenario_type=scenario_type,
+            db_results=table_preview,   # already trimmed to ≤ 10 rows
+        )

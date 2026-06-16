@@ -1,31 +1,76 @@
-# 🚀 Implementation Phases
+# 🚀 DBLLM — Implementation Phases
 
-## Phase 1: Project Setup & UI Foundation
-- Initialize the project repository and set up the directory structure.
-- Build the Streamlit frontend.
-- Implement the database connection UI (Inputs for DB type, host, credentials, or URI).
-- Construct the basic chat interface layout.
+> Task tracker for the DBLLM development lifecycle.
+> ✅ = Complete | ⬜ = Pending
 
-## Phase 2: Mock Setup & Core Implementation
-- Define and write the actual Pydantic and TypedDict schemas in the `models/` directory.
-- Write the underlying Python code for the database tools (connection, schema extraction, execution).
-- Create a `mocks/` directory containing static JSON files that represent perfect LLM responses for the Planner, Analyst, and Speaker.
-- **Goal:** Establish the data models and tools without making any actual API calls to Groq.
+---
 
-## Phase 3: Architecture Integration (Mock Flow)
-- Assemble the LangChain using the `core/` logic.
-- Wire the Planner, Analyst (Tool Loop), and Speaker nodes together.
-- Inject the mock JSON data to simulate the LLM.
-- **Goal:** Ensure the state updates correctly across nodes, the strict validation edges work, and the Streamlit UI successfully renders the mock output (including mock tables/charts).
+## Phase 1: Project Setup & UI Foundation ✅
 
-## Phase 4: LLM Integration
-- Remove the mock data and integrate the ChatGroq models.
-- Implement dynamic prompting for the Planner, Analyst, and Speaker.
-- Connect the initialization phase to generate real one-liner descriptions using the LLM.
-- Integrate Langfuse callbacks for full tracing and token monitoring.
+- [x] Initialize the project repository with `uv init`
+- [x] Set up `.python-version` (3.12+), `pyproject.toml`, `.gitignore`
+- [x] Create the directory structure: `ui/`, `core/`, `tools/`, `middleware/`, `models/`, `config/`, `mocks/`
+- [x] Add `__init__.py` to all packages
+- [x] Create `.env.example` with `GROQ_API_KEY`, `LANGFUSE_*` variables
+- [x] Build the Streamlit frontend entry point (`main.py`)
+- [x] Implement custom CSS injection (`ui/styles.py`) — Inter font, dark sidebar, gradient buttons, status badges
+- [x] Implement the database connection sidebar (`ui/sidebar.py`) — engine selector, URI/fields toggle, form validation
+- [x] Construct the basic chat interface layout (`ui/chat.py`) — welcome card, disabled input when disconnected
+- [x] Initialize session state (`messages`, `connected`)
 
-## Phase 5: Fine-Tuning, Testing & Hardening
-- Test the application against various live databases (PostgreSQL/MySQL).
-- Handle edge cases, prompt refinement, and syntax errors.
-- Test the Human-in-the-Loop interventions and Summarization middleware under heavy context loads.
-- Squash production bugs and finalize the MVP.
+## Phase 2: Mock Setup & Core Implementation ✅
+
+- [x] Define Pydantic schemas (`models/schemas.py`) — `PlannerOutput`, `SpeakerOutput`
+- [x] Define LangGraph state (`models/state.py`) — `GraphState` TypedDict with all pipeline fields
+- [x] Write SQLAlchemy-based schema extraction (`tools/init_tools.py`) — `extract_database_schema(uri)` with binary sanitization, sample rows, FK introspection
+- [x] Write SQL validation tool (`tools/analyst_read_tools.py`) — `validate_sql_syntax()` blocking DROP/DELETE/UPDATE
+- [x] Write mock query execution tool (`tools/analyst_read_tools.py`) — `execute_mock_query()`
+- [x] Create mock data (`mocks/mock_data.py`) — `MOCK_SCHEMA_CONTEXT` (Students & Courses, 3 tables)
+- [x] Create 4 mock scenarios: SCENARIO_NORMAL, SCENARIO_TABLE, SCENARIO_CHART, SCENARIO_OUT_OF_SCOPE
+- [x] Implement `get_mock_data(query)` keyword-based scenario router
+- [x] Create placeholder tool files: `analyst_create_tools.py`, `analyst_update_tools.py`, `analyst_delete_tools.py`, `planner_tools.py`, `speaker_tools.py`
+
+## Phase 3: Architecture Integration (Mock Flow) ✅
+
+- [x] Create `core/nodes/` package with split node architecture
+- [x] Implement Guardrail Node (`core/nodes/guardrail.py`) — scope check via mock data, conditional routing
+- [x] Implement Planner Node (`core/nodes/planner.py`) — mock planner output with Pydantic future-proofing
+- [x] Implement Analyst Node (`core/nodes/analyst.py`) — mock SQL generation
+- [x] Implement Validator Node (`core/nodes/validate.py`) — SQL safety gate using `validate_sql_syntax`
+- [x] Implement Executor Node (`core/nodes/execute.py`) — mock query execution via `execute_mock_query`
+- [x] Implement Speaker Node (`core/nodes/speaker.py`) — error/out-of-scope/normal response handling
+- [x] Assemble LangGraph pipeline (`core/graph.py`) — `build_graph()` with `StateGraph`, conditional edges, compile
+- [x] Implement guardrail routing gate (`_guardrail_router`) — routes to planner or speaker
+- [x] Implement validation routing gate (`_validation_router`) — routes to executor or speaker
+- [x] Integrate graph into Streamlit chat (`ui/chat.py`) — `graph_app.invoke()` with `st.status()` progress
+- [x] Implement mock-bypass connection flow (`ui/sidebar.py`) — `_is_mock_credentials()` detection, `MOCK_SCHEMA_CONTEXT` loading
+- [x] Add URI builder (`ui/sidebar.py`) — `_build_connection_uri()` with URL encoding
+- [x] Implement result rendering (`ui/chat.py`) — `_render_result()` for table/chart/markdown based on scenario_type
+- [x] Add artificial latency (`time.sleep`) to each node for realistic progress display
+- [x] Flatten `tools/` directory structure (migrated from `tools/db_tools.py`)
+
+## Phase 4: LLM Integration ⬜
+
+- [ ] Remove mock data injection from all nodes and replace with real ChatGroq LLM calls
+- [ ] Implement dynamic prompting for the Planner node with structured output (PlannerOutput schema)
+- [ ] Implement dynamic prompting for the Analyst node (SQL generation from planner output + schema context)
+- [ ] Implement dynamic prompting for the Speaker node with structured output (SpeakerOutput schema)
+- [ ] Implement LLM-based guardrail scope checking (replace keyword-based mock routing)
+- [ ] Connect initialization phase to generate real one-liner table descriptions using LLM
+- [ ] Integrate Langfuse callbacks for full tracing and token monitoring
+- [ ] Replace `execute_mock_query` with real SQLAlchemy query execution
+- [ ] Update `MODELS.md` with final model assignments and configuration
+- [ ] End-to-end testing with live database + real LLM
+
+## Phase 5: Fine-Tuning, Testing & Hardening ⬜
+
+- [ ] Test against live PostgreSQL databases
+- [ ] Test against live MySQL databases
+- [ ] Handle edge cases in SQL generation (complex joins, subqueries, aggregations)
+- [ ] Prompt refinement for accuracy and consistency
+- [ ] Implement Human-in-the-Loop (HITL) interventions (`middleware/`)
+- [ ] Implement Summarization middleware for context compression
+- [ ] Implement Scope Checker middleware
+- [ ] Handle SQL syntax errors gracefully with retry logic
+- [ ] Performance optimization and latency reduction
+- [ ] Squash production bugs and finalize MVP

@@ -1,17 +1,18 @@
 """
-ui/sidebar.py — Phase 3 Sidebar with Mock Bypass
+ui/sidebar.py — Phase 4 Sidebar with Real Database Connection
 
 Renders the sidebar with database connection form, validation, and status indicator.
-Supports a mock bypass: when host=mock_host, user=mock_user, password=mock_pass,
-dbname=mock_db, the sidebar loads MOCK_SCHEMA_CONTEXT instead of calling SQLAlchemy.
+On connect, extracts the real database schema via SQLAlchemy + LLM descriptions.
+
+Phase 4: Removed mock bypass logic. All connections go through real schema extraction.
 """
 
-import time
 import urllib.parse
 
 import streamlit as st
 
-from mocks.mock_data import MOCK_SCHEMA_CONTEXT
+from models.chat_memory import clear_session, init_chat_db
+from tools.init_tools import build_schema_summary, extract_database_schema
 
 
 def _build_connection_uri(engine: str, host: str, port: str, user: str, password: str, dbname: str) -> str:
@@ -20,16 +21,6 @@ def _build_connection_uri(engine: str, host: str, port: str, user: str, password
     safe_user = urllib.parse.quote_plus(user)
     safe_pwd = f":{urllib.parse.quote_plus(password)}" if password else ""
     return f"{driver}://{safe_user}{safe_pwd}@{host}:{port}/{dbname}"
-
-
-def _is_mock_credentials(host: str, user: str, password: str, dbname: str) -> bool:
-    """Check if the user entered the exact mock bypass credentials."""
-    return (
-        host.strip() == "mock_host"
-        and user.strip() == "mock_user"
-        and password == "mock_pass"
-        and dbname.strip() == "mock_db"
-    )
 
 
 def render_sidebar():
@@ -45,16 +36,6 @@ def render_sidebar():
             "<strong>Supported engines:</strong><br>"
             "• <strong>PostgreSQL</strong> (via psycopg2)<br>"
             "• <strong>MySQL</strong> (via PyMySQL)"
-            "</div>",
-            unsafe_allow_html=True,
-        )
-
-        # ── Mock credentials hint ──
-        st.markdown(
-            '<div class="db-info-box">'
-            "💡 <strong>Quick Demo:</strong> Use <code>mock_host</code>, "
-            "<code>mock_user</code>, <code>mock_pass</code>, <code>mock_db</code> "
-            "to load a mock schema instantly."
             "</div>",
             unsafe_allow_html=True,
         )
@@ -96,7 +77,7 @@ def render_sidebar():
                 password = st.text_input("Password", type="password", key="db_password")
                 dbname = st.text_input("Database Name", placeholder="my_database", key="db_name")
 
-            submitted = st.form_submit_button("⚡ Connect", width="stretch")
+            submitted = st.form_submit_button("⚡ Connect", use_container_width=True)
 
         # ── Validation & connection ──
         if submitted:
@@ -123,41 +104,49 @@ def render_sidebar():
                     st.error(err, icon="🚫")
                 st.session_state.connected = False
             else:
-                # ── Mock Bypass Check ──
-                if (
-                    input_mode == "Individual Fields"
-                    and _is_mock_credentials(host, user, password, dbname)
-                ):
-                    with st.spinner("Loading mock schema…"):
-                        time.sleep(0.5)
-                    st.session_state.connected = True
-                    st.session_state.connected_engine = "Mock (Demo)"
-                    st.session_state.connection_uri = "mock://mock_host/mock_db"
-                    st.session_state.db_schema_context = MOCK_SCHEMA_CONTEXT
-                    st.toast("Mock database connected! Schema loaded.", icon="🧪")
-                else:
-                    # Build the resolved URI for future use
-                    resolved_uri = (
-                        uri.strip()
-                        if input_mode == "Connection String (URI)"
-                        else _build_connection_uri(
-                            engine, host.strip(), port.strip(), user.strip(), password, dbname.strip()
-                        )
+                # Build the resolved URI
+                resolved_uri = (
+                    uri.strip()
+                    if input_mode == "Connection String (URI)"
+                    else _build_connection_uri(
+                        engine, host.strip(), port.strip(), user.strip(), password, dbname.strip()
                     )
-                    with st.spinner("Connecting to database…"):
-                        time.sleep(1.2)  # simulate latency
-                    st.session_state.connected = True
-                    st.session_state.connected_engine = engine
-                    st.session_state.connection_uri = resolved_uri
-                    st.toast("Database connected successfully!", icon="✅")
+                )
+
+                # ── Real connection: extract schema via SQLAlchemy + LLM ──
+                with st.spinner("Connecting to database & extracting schema..."):
+                    try:
+                        schema = extract_database_schema(resolved_uri)
+                        summary = build_schema_summary(schema)
+                        st.session_state.connected = True
+                        st.session_state.connected_engine = engine
+                        st.session_state.connection_uri = resolved_uri
+                        st.session_state.db_schema_context = schema
+                        st.session_state.schema_summary = summary  # Task 3
+                        # Initialise SQLite chat memory and assign a fresh session
+                        init_chat_db()
+                        import uuid  # noqa: PLC0415
+                        st.session_state.chat_session_id = str(uuid.uuid4())
+                        table_count = len(schema)
+                        st.toast(
+                            f"Connected! Extracted schema for {table_count} table(s).",
+                            icon="✅",
+                        )
+                    except Exception as exc:
+                        st.error(
+                            f"Connection failed: {exc}",
+                            icon="🚫",
+                        )
+                        st.session_state.connected = False
 
         # ── Disconnect button (when connected) ──
         if st.session_state.connected:
-            if st.button("Disconnect", width="stretch", key="disconnect_btn"):
+            if st.button("Disconnect", use_container_width=True, key="disconnect_btn"):
                 st.session_state.connected = False
                 st.session_state.pop("connection_uri", None)
                 st.session_state.pop("connected_engine", None)
                 st.session_state.pop("db_schema_context", None)
+                st.session_state.pop("schema_summary", None)
                 st.toast("Disconnected.", icon="🔌")
                 st.rerun()
 

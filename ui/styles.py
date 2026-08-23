@@ -186,6 +186,83 @@ def inject_custom_css():
             color: #a5b4fc !important;
         }
 
+        /* ── Write Form Card ── */
+        .write-form-card {
+            background: linear-gradient(135deg, rgba(99,102,241,0.10), rgba(139,92,246,0.07));
+            border: 1px solid rgba(99,102,241,0.40);
+            border-radius: 18px;
+            padding: 24px 28px 20px 28px;
+            margin: 12px 0 20px 0;
+            backdrop-filter: blur(14px);
+            box-shadow: 0 4px 24px rgba(99,102,241,0.12);
+        }
+        .write-form-header {
+            font-size: 1.15rem;
+            font-weight: 700;
+            color: #a78bfa;
+            margin-bottom: 3px;
+            display: flex;
+            align-items: center;
+            gap: 8px;
+        }
+        .write-form-subtitle {
+            font-size: 0.85rem;
+            color: #94a3b8;
+            margin-bottom: 18px;
+            line-height: 1.5;
+        }
+        .write-form-table-badge {
+            display: inline-flex;
+            align-items: center;
+            gap: 4px;
+            background: rgba(99,102,241,0.18);
+            color: #c4b5fd;
+            border: 1px solid rgba(99,102,241,0.30);
+            border-radius: 8px;
+            padding: 2px 10px;
+            font-size: 0.78rem;
+            font-weight: 600;
+            letter-spacing: 0.04em;
+            margin-left: 8px;
+        }
+        .prefilled-hint {
+            font-size: 0.73rem;
+            color: #818cf8;
+            margin-top: -10px;
+            margin-bottom: 4px;
+            font-style: italic;
+        }
+        .fk-hint {
+            font-size: 0.73rem;
+            color: #64748b;
+            margin-top: -10px;
+            margin-bottom: 4px;
+        }
+        .write-form-divider {
+            border: none;
+            border-top: 1px solid rgba(99,102,241,0.18);
+            margin: 16px 0;
+        }
+        /* Submit / Cancel button area */
+        .write-form-actions {
+            display: flex;
+            gap: 12px;
+            margin-top: 8px;
+        }
+        /* write_success scenario response */
+        .write-success-banner {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            background: rgba(34,197,94,0.10);
+            border: 1px solid rgba(34,197,94,0.25);
+            border-radius: 12px;
+            padding: 14px 18px;
+            color: #4ade80;
+            font-weight: 500;
+            margin: 6px 0;
+        }
+
         /* ── Hide Streamlit branding ── */
         #MainMenu {visibility: hidden;}
         footer {visibility: hidden;}

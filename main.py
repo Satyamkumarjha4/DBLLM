@@ -5,6 +5,18 @@ Orchestrates page config, custom styling, session state, sidebar, and chat inter
 Initializes the Langfuse singleton before any tracing-related imports.
 """
 
+# ── MySQL compatibility shim ──────────────────────────────────────────────────
+# PyMySQL is a pure-Python MySQL driver already in the project's dependencies.
+# Calling install_as_MySQLdb() registers it under the 'MySQLdb' module name so
+# that any code (or SQLAlchemy dialect) that does `import MySQLdb` succeeds
+# even without the native mysqlclient C-extension installed.
+try:
+    import pymysql
+    pymysql.install_as_MySQLdb()
+except ImportError:
+    pass  # pymysql not available — MySQL connections will fall back to native driver
+# ─────────────────────────────────────────────────────────────────────────────
+
 import streamlit as st
 
 from config.observability import init_langfuse

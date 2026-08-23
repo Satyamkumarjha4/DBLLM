@@ -37,6 +37,23 @@ _MUTATION_EXPRESSION_TYPES: tuple[type[exp.Expression], ...] = (
     exp.TruncateTable,
     exp.Command,        # catches EXECUTE / raw command statements
     exp.Execute,        # explicit EXECUTE statement
+    exp.Into,           # CREATE ... SELECT / INSERT ... INTO (sqlglot 30.x)
+    exp.Grant,          # GRANT ALL / GRANT operations
+)
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Dangerous function denylist — functions that can cause Denial-of-Service
+# or data leakage even in SELECT queries (sqlglot AST level).
+# These are checked via the function name in the AST.
+# ─────────────────────────────────────────────────────────────────────────────
+_DANGEROUS_FUNCTIONS: tuple[str, ...] = (
+    "pg_sleep",
+    "pg_read_file",
+    "pg_write_file",
+    "pg_try_advisory_lock",
+    "dblink",
+    "pg_cancel_backend",
+    "pg_terminate_backend",
 )
 
 
@@ -88,6 +105,21 @@ def validate_sql_syntax(sql_query: str) -> bool:
                     node,
                 )
                 return False
+
+    # ── Step 2b: Check for dangerous SQL functions (DoS / data leakage) ──
+    for statement in statements:
+        if statement is None:
+            continue
+        for node in statement.walk():
+            if isinstance(node, exp.Func):
+                func_name = (node.name or "").lower()
+                if func_name in _DANGEROUS_FUNCTIONS:
+                    logger.warning(
+                        "validate_sql_syntax: dangerous function detected — %s [%s] — REJECTING.",
+                        func_name,
+                        node,
+                    )
+                    return False
 
     logger.debug("validate_sql_syntax: query passed AST validation.")
     return True

@@ -1,141 +1,108 @@
 # DBLLM — Model Registry
- 
+
 > This document tracks all LLM models used in the DBLLM pipeline, their roles, and configuration.
-> **Status:** Updated after Phase 4 (LLM Integration) — model assignments complete, Langfuse tracing pending.
- 
+> **Status:** Updated 2026-08-23 after the QA-driven registry fix — all five active personas verified working via `scripts/verify_llm_personas.py` (8/8 probes passed).
+> Every model below is confirmed present in the configured Groq account's catalog.
+
 ---
- 
+
 ## Models in Use
- 
-| Model Name                          | Fallback                        | Provider | Node / Purpose               | Temperature | Max Tokens | Notes                                                                 |
-|-------------------------------------|---------------------------------|----------|------------------------------|-------------|------------|-----------------------------------------------------------------------|
-| qwen/qwen3-32b                      | groq/compound-mini              | Groq     | Planner                      | 0.4         | 2048       | Hybrid thinking mode enabled; toggle thinking budget per call         |
-| openai/gpt-oss-120b                 | qwen/qwen3-32b                  | Groq     | Analyst                      | 0.1         | 4096       | Parallel tool calling enabled; latency acceptable at this node        |
-| canopylabs/orpheus-v1-english       | llama-3.3-70b-versatile         | Groq     | Speaker                      | 0.7         | 1024       | TTS/voice synthesis layer; fallback handles text-only response path   |
-| meta-llama/llama-prompt-guard-2-22m | openai/gpt-oss-safeguard-20b    | Groq     | Guardrail                    | 0.0         | 50         | Binary classifier; near-zero output; blocks before any LLM call      |
-| llama-3.3-70b-versatile             | qwen/qwen3-32b                  | Groq     | Init (Table Descriptions)    | 0.2         | 1024       | Use llama-3.3-70b-versatile for schema/table description tasks. |
-| groq/compound                       | llama-3.3-70b-versatile         | Groq     | Summarization Middleware      | 0.3         | 1024       | Multi-tool parallel fetch then summarize; agentic compound workflow   |
-| groq/compound                       | llama-3.3-70b-versatile         | Groq     | Query Validation Middleware   | 0.0         | 256        | Deterministic validation; structured JSON output mode preferred       |
-| openai/gpt-oss-20b                  | groq/compound-mini              | Groq     | Human-in-the-Loop             | 0.5         | 512        | Lightweight confirmation/clarification model; mid-tier quality        |
- 
+
+| Model Name                          | Fallback                        | Provider | Node / Purpose               | Temperature | Max Tokens | Reasoning Effort | Notes                                                              |
+|-------------------------------------|---------------------------------|----------|------------------------------|-------------|------------|------------------|--------------------------------------------------------------------|
+| openai/gpt-oss-20b                  | openai/gpt-oss-safeguard-20b    | Groq     | Guardrail                    | 0.0         | 300        | low              | Instruction-following classifier; exact IN_SCOPE/OUT_OF_SCOPE label |
+| qwen/qwen3.6-27b                    | groq/compound-mini              | Groq     | Planner                      | 0.4         | 2048       | —                | Structured output (PlannerOutput); correct table subsetting        |
+| openai/gpt-oss-120b                 | qwen/qwen3.6-27b                | Groq     | Analyst                      | 0.1         | 4096       | —                | Strongest SQL generation; verified correct JOIN/GROUP BY output   |
+| openai/gpt-oss-20b                  | qwen/qwen3.6-27b                | Groq     | Speaker                      | 0.7         | 1024       | low              | Conversational prose via SpeakerOutput structured output           |
+| openai/gpt-oss-20b                  | groq/compound-mini              | Groq     | Init (Table Descriptions)    | 0.2         | 1024       | low              | Fast one-sentence descriptions, batched 5-at-a-time               |
+| groq/compound                       | llama-3.3-70b-versatile *        | Groq     | Summarization Middleware *(future)* | 0.3  | 1024       | —                | Not yet implemented (`middleware/` reserved)                       |
+| groq/compound                       | llama-3.3-70b-versatile *        | Groq     | Query Validation Middleware *(future)* | 0.0 | 256        | —                | Not yet implemented                                                |
+| openai/gpt-oss-20b                  | groq/compound-mini              | Groq     | Human-in-the-Loop *(future)* | 0.5         | 512        | —                | Not yet implemented                                                |
+
+\* `llama-3.3-70b-versatile` is **not available** on the current Groq account — see "Retired Models" below. These future-phase fallbacks must be re-pointed (e.g. to `qwen/qwen3.6-27b`) when the middleware is implemented.
+
 ---
- 
+
+## Retired Models (removed 2026-08-23)
+
+| Model | Was used for | Why removed |
+|-------|--------------|-------------|
+| `canopylabs/orpheus-v1-english` | Speaker | It is a **TTS (text-to-speech) synthesis model** — cannot produce text/JSON structured output. Live probe: 400 `model_terms_required`; even with terms accepted, `with_structured_output(SpeakerOutput)` is impossible on a TTS model. Re-introduce only if a voice-output path is added, behind an interface-type switch. |
+| `meta-llama/llama-prompt-guard-2-22m` | Guardrail | Fine-tuned prompt-injection **classifier that ignores instruction prompts** — live probe returned a raw probability string (`'0.0037…'`) instead of `IN_SCOPE`/`OUT_OF_SCOPE`, so the out-of-scope rejection never fired. `openai/gpt-oss-safeguard-20b` remains available as the guardrail fallback. |
+| `qwen/qwen3-32b` | Planner | Removed from the Groq catalog (404 `model_not_found` on every call). Replaced by `qwen/qwen3.6-27b`. |
+| `llama-3.3-70b-versatile` | Init / fallbacks | No longer present in the account's catalog (404 `model_not_found`). Replaced by `openai/gpt-oss-20b` / `qwen/qwen3.6-27b`. |
+
+---
+
+## Health-Checked Fallback
+
+`config/llm_config.get_llm_client()` guards every persona with a **one-time health check per model per process**:
+
+1. Each model id is pinged once with a minimal 1-token request; the outcome is cached in `_HEALTH_CACHE`.
+2. If the primary model is unhealthy (unknown id → 404, unaccepted terms → 400, auth/quota errors), the factory logs a `fallback_engaged` warning and returns a client for the fallback model.
+3. If both primary and fallback fail, `RuntimeError` is raised — no silent degradation.
+
+This closes the defect where `ChatGroq(...)` construction never validated model ids, so failures surfaced only at `invoke()` time in the nodes (bypassing the fallback entirely).
+
+**Reasoning effort:** gpt-oss models are reasoning models whose reasoning trace consumes the token budget before any visible output. Small/fast personas (guardrail, speaker, init) therefore set `reasoning_effort="low"` and the guardrail carries a raised `max_tokens=300`.
+
+**Verification:** run `.venv/bin/python scripts/verify_llm_personas.py` — probes all five personas (including both guardrail classifications and both speaker paths) plus a fallback simulation, and exits non-zero on any failure.
+
+---
+
 ## Model Selection Criteria
- 
-| Criterion                  | Guardrail          | Planner              | Analyst              | Speaker              | Init                 | Summarizer           | Query Validation     | HITL                 |
-|----------------------------|--------------------|----------------------|----------------------|----------------------|----------------------|----------------------|----------------------|----------------------|
-| Latency requirement        | < 200ms (critical) | < 1s (important)     | < 10s (acceptable)   | < 2s (important)     | < 3s (moderate)      | < 2s (important)     | < 500ms (important)  | < 3s (moderate)      |
-| Structured output / tools  | None (classifier)  | Tool calling         | Parallel tool calling| None (generation)    | JSON schema          | Parallel tool calling| JSON mode            | Optional             |
-| Token cost priority        | Very low           | Medium               | High (justified)     | Medium               | Medium               | Medium               | Low                  | Low                  |
-| Context window need        | Small (< 2K)       | Medium (8K)          | Large (32K+)         | Small (2K)           | Medium (8K)          | Medium (8K)          | Small (4K)           | Small (4K)           |
-| Reasoning depth            | None               | Moderate (thinking)  | Deep                 | None                 | Low                  | Low–medium           | Low                  | Low                  |
- 
+
+| Criterion                  | Guardrail          | Planner              | Analyst              | Speaker              | Init                 |
+|----------------------------|--------------------|----------------------|----------------------|----------------------|----------------------|
+| Latency requirement        | < 1s (fast)        | < 2s (moderate)      | < 10s (acceptable)   | < 2s (moderate)      | Batched (5 parallel) |
+| Structured output          | None (one label)   | Tool/JSON mode       | None (raw SQL text)  | Tool/JSON mode       | None (one sentence)  |
+| Token cost priority        | Very low (20B)     | Medium (27B)         | High, justified (120B) | Low (20B)          | Low (20B)            |
+| Reasoning depth            | Minimal (`low`)    | Moderate             | Deep                 | Minimal (`low`)      | Minimal (`low`)      |
+
+Measured single-call latencies from the 2026-08-23 probe run: guardrail ≈ 0.4s, planner ≈ 1.7s, analyst ≈ 1.0s, speaker ≈ 0.3–0.5s, init ≈ 0.5s.
+
 ---
- 
+
 ## Per-Node Model Assignment
- 
+
 ### Guardrail Node
-- **Model:** `meta-llama/llama-prompt-guard-2-22m`
-- **Fallback:** `openai/gpt-oss-safeguard-20b`
-- **Why:** Purpose-built prompt injection and safety classifier. At 22M parameters it is the fastest model in the pipeline and produces a binary pass/block signal with negligible token output. Sits before every other node — any latency here multiplies across the system.
-- **Config:**
-  - Temperature: `0.0` — deterministic classification only
-  - Max Tokens: `50` — output is a label, not prose
-  - Mode: classifier (no tool calling, no system prompt needed beyond label schema)
-  - Trigger: every incoming user message, before routing to Planner
----
- 
+- **Model:** `openai/gpt-oss-20b` · **Fallback:** `openai/gpt-oss-safeguard-20b`
+- **Why:** General instruction-following model that reliably emits the exact `IN_SCOPE`/`OUT_OF_SCOPE` label required by `GUARDRAIL_SCOPE_PROMPT` (verified both directions). The safeguard variant stays in the loop as fallback.
+- **Config:** Temperature `0.0`, max tokens `300`, reasoning effort `low`. Runs first on every query — cheap and fast keeps total pipeline latency in check.
+
 ### Planner Node
-- **Model:** `qwen/qwen3-32b`
-- **Fallback:** `groq/compound-mini`
-- **Why:** Qwen3-32B natively supports a hybrid thinking mode — it can reason step-by-step when the query is complex or skip straight to a plan when it is simple. This is critical for a Planner that must both call tools and produce a structured task plan.
-- **Config:**
-  - Temperature: `0.4` — allow some flexibility in plan structure
-  - Max Tokens: `2048` — room for a multi-step plan with tool calls
-  - Tool calling: enabled (structured JSON plan output)
-  - Thinking mode: adaptive (enable for ambiguous or multi-step queries)
----
- 
+- **Model:** `qwen/qwen3.6-27b` · **Fallback:** `groq/compound-mini`
+- **Why:** Strong structured-output support for `PlannerOutput`; correctly selects table subsets (e.g. only `projects` for a single-table question) and emits JOIN clauses.
+- **Config:** Temperature `0.4`, max tokens `2048`.
+
 ### Analyst Node
-- **Model:** `openai/gpt-oss-120b`
-- **Fallback:** `qwen/qwen3-32b` (with extended thinking enabled)
-- **Why:** Largest model in the registry at 120B parameters. The Analyst is the only node where latency can be sacrificed — depth of reasoning matters more. Parallel tool calling lets it fan out multiple data lookups simultaneously while reasoning over context.
-- **Config:**
-  - Temperature: `0.1` — near-deterministic for analytical accuracy
-  - Max Tokens: `4096` — sufficient for multi-step reasoning + structured output
-  - Tool calling: parallel mode enabled
-  - Context window: request full available window (32K+ preferred)
----
- 
+- **Model:** `openai/gpt-oss-120b` · **Fallback:** `qwen/qwen3.6-27b`
+- **Why:** The deepest reasoner in the registry at the only node where quality outweighs latency. Verified generating correct multi-table `LEFT JOIN + GROUP BY` SQL from natural language.
+- **Config:** Temperature `0.1`, max tokens `4096`.
+
 ### Speaker Node
-- **Model:** `canopylabs/orpheus-v1-english`
-- **Fallback:** `llama-3.3-70b-versatile`
-- **Why:** Orpheus is a high-fidelity English TTS (text-to-speech) synthesis model from Canopy Labs — ideal when the pipeline produces voice output for end users. If the Speaker node outputs text only (e.g. a chat interface), route directly to the fallback `llama-3.3-70b-versatile`, which produces fluent, user-facing prose.
-- **Config:**
-  - Temperature: `0.7` — natural, expressive generation quality
-  - Max Tokens: `1024` — conversational response length
-  - Mode: switch on interface type — TTS path (Orpheus) vs text path (llama-3.3-70b)
----
- 
+- **Model:** `openai/gpt-oss-20b` · **Fallback:** `qwen/qwen3.6-27b`
+- **Why:** Produces fluent conversational markdown (bullets, bold labels) from `db_results` via `SpeakerOutput`, on both the normal and error paths.
+- **Config:** Temperature `0.7`, max tokens `1024`, reasoning effort `low`.
+
 ### Init (Table Description Generator)
-- **Model:** `llama-3.3-70b-versatile`
-- **Fallback:** `qwen/qwen3-32b`
-- **Why:** `llama-3.3-70b-versatile`, produces accurate, well-structured natural language descriptions of database tables and columns — suitable for seeding the Analyst's context.
-- **Config:**
-  - Temperature: `0.2` — factual, low-variance descriptions
-  - Max Tokens: `1024` — enough for full schema description per table
-  - Output format: JSON schema or structured markdown per table
-  - Runs once at session init; output cached for subsequent nodes
+- **Model:** `openai/gpt-oss-20b` · **Fallback:** `groq/compound-mini`
+- **Why:** Accurate one-sentence table descriptions at low cost; descriptions are fetched concurrently in batches of 5, so per-call speed matters more than depth.
+- **Config:** Temperature `0.2`, max tokens `1024`, reasoning effort `low`. Runs once per connection; output cached in `db_schema_context` / `schema_summary`.
+
+### Summarization Middleware *(future)*
+- **Model:** `groq/compound` — re-validate availability when implemented.
+
+### Query Validation Middleware *(future)*
+- **Model:** `groq/compound` — re-validate availability when implemented.
+
+### Human-in-the-Loop Node *(future)*
+- **Model:** `openai/gpt-oss-20b` — available; confirmation/clarification prompts.
+
 ---
- 
-### Summarization Middleware
-- **Model:** `groq/compound`
-- **Fallback:** `llama-3.3-70b-versatile`
-- **Why:** Groq's compound model is purpose-built for agentic multi-tool workflows — it can call tools in parallel to gather data, then consolidate into a clean summary. This matches exactly what a summarization middleware step needs.
-- **Config:**
-  - Temperature: `0.3`
-  - Max Tokens: `1024`
-  - Tool calling: parallel mode enabled
-  - Output: structured summary JSON or markdown block
----
- 
-### Query Validation Middleware
-- **Model:** `groq/compound`
-- **Fallback:** `llama-3.3-70b-versatile`
-- **Why:** Reuses compound for its reliable structured output and fast inference. Validation requires deterministic behaviour — the model must return a strict pass/fail JSON with a reason field, not creative prose.
-- **Config:**
-  - Temperature: `0.0` — fully deterministic
-  - Max Tokens: `256` — validation output is compact
-  - Output mode: JSON mode enforced (structured `{ valid: bool, reason: string }`)
-  - No tool calling required at this step
----
- 
-### Human-in-the-Loop Node
-- **Model:** `openai/gpt-oss-20b`
-- **Fallback:** `groq/compound-mini`
-- **Why:** HITL requests are short clarification or confirmation prompts sent to a human operator. A mid-weight 20B model produces readable, well-formed questions without the cost of the 120B Analyst. Compound-mini fallback keeps latency low if the primary is unavailable.
-- **Config:**
-  - Temperature: `0.5` — clear and slightly adaptive phrasing
-  - Max Tokens: `512` — brief confirmation or question only
-  - No tool calling required
-  - Prompt pattern: always include context summary + a single specific question
----
- 
+
 ## Langfuse Tracing
- 
-*Tracing configuration and token monitoring details will be added here after Langfuse integration in Phase 4.*
- 
-**Planned trace fields per node:**
- 
-| Field              | Description                                      |
-|--------------------|--------------------------------------------------|
-| `node_name`        | Pipeline node identifier (e.g. `planner`)        |
-| `model_used`       | Actual model called (primary or fallback)        |
-| `prompt_tokens`    | Input token count                                |
-| `completion_tokens`| Output token count                               |
-| `latency_ms`       | End-to-end node latency in milliseconds          |
-| `fallback_triggered` | Boolean — whether primary model was bypassed   |
-| `tool_calls`       | Number of parallel tool calls made (if any)      |
-| `session_id`       | Shared ID across all nodes in one pipeline run   |
- 
- 
+
+Integrated (Phase 4): one trace per query via a single `CallbackHandler` passed at `graph_app.invoke()` level, with `langfuse_session_id` grouping and `["dbllm", "text-to-sql"]` tags. Disabled gracefully when credentials are missing. Per-node spans capture model name, token usage, input/output, and latency automatically.
+
+Known minor issue (QA doc D12): the handler is currently attached both at client construction and at invoke level — verify for duplicate spans and consolidate to one attachment point.

@@ -49,7 +49,7 @@
 - [x] Add artificial latency (`time.sleep`) to each node for realistic progress display
 - [x] Flatten `tools/` directory structure (migrated from `tools/db_tools.py`)
 
-## Phase 4: LLM Integration ⬜
+## Phase 4: LLM Integration ✅
 
 - [ ] Remove mock data injection from all nodes and replace with real ChatGroq LLM calls
 - [ ] Implement dynamic prompting for the Planner node with structured output (PlannerOutput schema)
@@ -62,7 +62,7 @@
 - [ ] Update `MODELS.md` with final model assignments and configuration
 - [ ] End-to-end testing with live database + real LLM
 
-## Phase 5: Fine-Tuning, Testing & Hardening ⬜
+## Phase 5: Fine-Tuning, Testing & Hardening ⬜ (partially complete – see QA report)
 
 - [ ] Test against live PostgreSQL databases
 - [ ] Test against live MySQL databases

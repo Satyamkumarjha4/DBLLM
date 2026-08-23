@@ -61,7 +61,7 @@ def guardrail_node(state: GraphState) -> dict[str, Any]:
     )
 
     # ── Invoke LLM (callbacks propagated from graph config) ──
-    llm = get_llm_client(persona="guardrail")
+    llm, fallback_engaged_guardrail = get_llm_client(persona="guardrail")
 
     try:
         response = llm.invoke([HumanMessage(content=prompt_text)])
@@ -77,6 +77,7 @@ def guardrail_node(state: GraphState) -> dict[str, Any]:
         return {
             "is_in_scope": False,
             "scenario_type": "out_of_scope",
+            "fallback_engaged": fallback_engaged_guardrail,
             "final_response": (
                 "🚫 I'm sorry, but that question doesn't seem to be related to "
                 "the connected database. I can only help with questions about "
@@ -88,4 +89,5 @@ def guardrail_node(state: GraphState) -> dict[str, Any]:
     return {
         "is_in_scope": True,
         "scenario_type": "normal",
+        "fallback_engaged": fallback_engaged_guardrail,
     }

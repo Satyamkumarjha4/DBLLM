@@ -5,6 +5,9 @@ build/
 dist/
 wheels/
 *.egg-info
+.zcode*
+.pytest_cache*
+.vscode*
 
 # Virtual environments
 .venv

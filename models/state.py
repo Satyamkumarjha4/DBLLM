@@ -38,6 +38,9 @@ class GraphState(TypedDict):
         generated_sql:     The SQL query produced by the Analyst node.
         is_sql_valid:      Result of the validation gate (True = safe to execute).
         db_results:        Rows returned from executing the SQL query.
+        chart_config:      Bar-chart axes chosen for chart rendering
+                           (``{"x": col, "y": col}``) — set by the Executor
+                           when scenario_type is "chart".
         final_response:    Human-readable answer produced by the Speaker node.
         error:             Error message propagated through the pipeline, if any.
     """
@@ -55,5 +58,15 @@ class GraphState(TypedDict):
     generated_sql: NotRequired[str]
     is_sql_valid: NotRequired[bool]
     db_results: NotRequired[list[dict[str, Any]]]
+    chart_config: NotRequired[dict[str, Any]]
     final_response: NotRequired[str]
     error: NotRequired[str]
+    fallback_engaged: NotRequired[bool]  # True if any node engaged a fallback model
+
+    # ── Write operation fields (Phase W1) ──
+    query_intent: NotRequired[str]              # "read" | "write"
+    write_operation_type: NotRequired[str]      # "insert" | "update"
+    write_form_spec: NotRequired[dict[str, Any]]  # structured form spec from Write Form Builder
+    write_pending: NotRequired[bool]            # True = form rendered, awaiting user submit
+    write_form_values: NotRequired[dict[str, Any]]  # collected form values after user submits
+    rows_affected: NotRequired[int]             # rows changed after write execution

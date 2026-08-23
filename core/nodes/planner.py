@@ -62,7 +62,7 @@ def planner_node(state: GraphState) -> dict[str, Any]:
     )
 
     # ── Invoke LLM with structured output (callbacks propagated from graph config) ──
-    llm = get_llm_client(persona="planner")
+    llm, fallback_engaged_planner = get_llm_client(persona="planner")
     structured_llm = llm.with_structured_output(PlannerOutput)
 
     try:
@@ -71,13 +71,22 @@ def planner_node(state: GraphState) -> dict[str, Any]:
         )
         planner_output: dict[str, Any] = result.model_dump()
     except Exception as exc:
-        logger.error("Planner LLM call failed: %s — using fallback.", exc)
-        # Fallback: use all tables
-        planner_output = {
-            "table_names": list(schema.keys()),
-            "reasoning": f"LLM call failed ({exc}); defaulting to all tables.",
-            "required_joins": None,
-        }
+        logger.warning("Planner tool-call invoke failed (%s) — trying json_mode fallback.", exc)
+        try:
+            json_llm = llm.with_structured_output(PlannerOutput, method="json_mode")
+            result = json_llm.invoke([HumanMessage(content=prompt_text)])
+            planner_output = result.model_dump()
+        except Exception as json_exc:
+            logger.error("Planner json_mode invoke also failed: %s — defaulting to all tables.", json_exc)
+            # Fallback: use all tables
+            planner_output = {
+                "table_names": list(schema.keys()),
+                "reasoning": f"LLM call failed ({exc}); defaulting to all tables.",
+                "required_joins": None,
+            }
 
     logger.info("Planner: Identified tables — %s", planner_output.get("table_names", []))
-    return {"planner_output": planner_output}
+    return {
+        "planner_output": planner_output,
+        "fallback_engaged": fallback_engaged_planner,
+    }

@@ -1,73 +1,69 @@
 """
-ui/chat.py — Phase 5 Chat Interface (SQLite Memory + Dynamic Context)
+ui/chat.py — Phase W Chat Interface (Write Operations + Smart Modal Form)
 
-Phase 5 refactors:
-  1. Chat history is read/written via ``models.chat_memory`` (SQLite) instead
-     of purely relying on ``st.session_state.messages``.
-  2. CRITICAL: Raw ``db_results`` are NEVER stored or re-rendered from history.
-     Only the user query, the LLM's final markdown, and a compact table preview
-     (≤ 10 rows) are persisted, eliminating Streamlit UI freeze.
-  3. ``schema_summary`` is passed to ``graph_app.invoke()`` so the Guardrail
-     and Planner nodes receive the lightweight context (Task 3).
-
-Langfuse tracing:
-  • Passes the CallbackHandler at the graph.invoke() level so the entire
-    pipeline (all LLM calls in all nodes) is captured as a single trace.
-  • Sets trace metadata (session_id, user_id, tags) for filtering in the
-    Langfuse dashboard.
+Key changes over Phase 5:
+  1. Detects ``write_pending`` in graph results and stores ``write_form_spec``
+     in ``st.session_state`` — the graph ends early and the UI renders the form.
+  2. ``_render_write_form()`` renders a styled inline form card with:
+       • Typed input widgets per column (text, number, date, checkbox, selectbox)
+       • Live FK dropdowns populated from the database
+       • Pre-filled values extracted from the user's query shown in highlighted fields
+       • Validation of required fields before submission
+  3. On form submit → ``_execute_write_from_form()`` calls ``write_executor_node``
+     directly (no re-invocation of full graph pipeline).
+  4. Chat input is disabled while a write form is pending.
 """
 
 from __future__ import annotations
 
+import datetime
 import uuid
+from typing import Any
 
 import pandas as pd
 import streamlit as st
 
 from config.observability import get_langfuse_handler
 from core.graph import app as graph_app
+from core.nodes.write_executor import write_executor_node
 from models.chat_memory import init_chat_db, load_messages, save_message
+from models.state import GraphState
+from tools.analyst_create_tools import fetch_current_row, fetch_fk_options
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Rendering helpers
+# Rendering helpers (READ path — unchanged)
 # ─────────────────────────────────────────────────────────────────────────────
 def _render_result(
     scenario_type: str,
     final_response: str,
     table_preview: list | None = None,
+    chart_config: dict | None = None,
 ) -> None:
-    """Render the final response based on the scenario type.
+    """Render the final response based on the scenario type."""
+    if scenario_type == "write_success":
+        st.markdown(
+            f'<div class="write-success-banner">✅ {final_response}</div>',
+            unsafe_allow_html=True,
+        )
+        return
 
-    Args:
-        scenario_type:  Pipeline scenario (table/chart/normal/out_of_scope).
-        final_response: LLM markdown response text.
-        table_preview:  Compact row list (≤ 10 rows) — used for re-rendering
-                        history WITHOUT the full raw db_results blob.
-    """
     st.markdown(final_response)
 
-    if table_preview:
-        df = pd.DataFrame(table_preview)
+    if not table_preview:
+        return
 
-        if scenario_type == "table":
-            st.dataframe(df, use_container_width=True, hide_index=True)
-
-        elif scenario_type == "chart":
-            if "grade" in df.columns and "count" in df.columns:
-                st.bar_chart(df, x="grade", y="count", use_container_width=True)
-            else:
-                st.dataframe(df, use_container_width=True, hide_index=True)
+    df = pd.DataFrame(table_preview)
+    if scenario_type == "chart" and chart_config:
+        x_col, y_col = chart_config["x"], chart_config["y"]
+        if x_col in df.columns and y_col in df.columns:
+            st.bar_chart(df, x=x_col, y=y_col, use_container_width=True)
+            return
+    st.dataframe(df, use_container_width=True, hide_index=True)
 
 
 def _render_history(session_id: str) -> None:
-    """Load and render all persisted messages for this session.
-
-    Uses the SQLite-backed ``load_messages`` so the in-memory
-    session_state list is NOT the source of truth for re-rendering.
-    Only the compact ``table_preview`` (≤ 10 rows) is re-rendered —
-    NOT the full raw ``db_results`` array.
-    """
+    """Load and render all persisted messages for this session."""
     messages = load_messages(session_id)
     for msg in messages:
         with st.chat_message(msg["role"]):
@@ -76,9 +72,304 @@ def _render_history(session_id: str) -> None:
                     scenario_type=msg.get("scenario_type", "normal"),
                     final_response=msg.get("content", ""),
                     table_preview=msg.get("table_preview"),
+                    chart_config=msg.get("chart_config"),
                 )
             else:
                 st.markdown(msg["content"])
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Write Form Widget builder
+# ─────────────────────────────────────────────────────────────────────────────
+def _widget_for_field(
+    field: dict[str, Any],
+    connection_uri: str,
+    field_idx: int,
+) -> Any:
+    """Render the appropriate Streamlit widget for a single form field.
+
+    Args:
+        field:          Field spec dict from write_form_spec["fields"].
+        connection_uri: Live DB URI for FK option fetching.
+        field_idx:      Index used to make widget keys unique.
+
+    Returns:
+        The value collected from the widget.
+    """
+    col_name: str = field["column"]
+    label: str = field.get("label", col_name)
+    col_type: str = (field.get("type") or "VARCHAR").upper()
+    nullable: bool = field.get("nullable", True)
+    prefilled = field.get("prefilled_value")
+    from_db: bool = field.get("_from_db", False)
+    fk_spec: dict | None = field.get("fk")
+    widget_key = f"write_field_{field_idx}_{col_name}"
+
+    # ── Required indicator ──
+    req_suffix = "" if nullable else " *"
+    display_label = f"{label}{req_suffix}"
+
+    def _prefill_hint() -> None:
+        """Render the appropriate pre-fill hint below a widget."""
+        if prefilled is None:
+            return
+        if from_db:
+            st.markdown(
+                '<div class="prefilled-hint" style="color:#34d399">📦 Current DB value</div>',
+                unsafe_allow_html=True,
+            )
+        else:
+            st.markdown(
+                '<div class="prefilled-hint">✨ Pre-filled from your query</div>',
+                unsafe_allow_html=True,
+            )
+
+    # ── FK → selectbox with live options ──
+    if fk_spec:
+        referred_table = fk_spec.get("referred_table", "")
+        referred_column = fk_spec.get("referred_column", "")
+        display_column = fk_spec.get("display_column")
+
+        options = fetch_fk_options(referred_table, referred_column, display_column, connection_uri)
+        option_labels = [opt["label"] for opt in options]
+        option_values = [opt["value"] for opt in options]
+
+        # Find pre-selected index if prefilled
+        default_idx = 0
+        if prefilled is not None and option_values:
+            try:
+                default_idx = option_values.index(prefilled)
+            except ValueError:
+                default_idx = 0
+
+        st.markdown(
+            f'<div class="fk-hint">🔗 Linked to <strong>{referred_table}</strong></div>',
+            unsafe_allow_html=True,
+        )
+
+        if not option_labels:
+            value = st.text_input(display_label, value=str(prefilled or ""), key=widget_key)
+        else:
+            selected_label = st.selectbox(
+                display_label,
+                options=option_labels,
+                index=default_idx,
+                key=widget_key,
+            )
+            # Return the underlying PK value, not the display label
+            if selected_label in option_labels:
+                value = option_values[option_labels.index(selected_label)]
+            else:
+                value = None
+
+        _prefill_hint()
+        return value
+
+    # ── Boolean ──
+    if "BOOL" in col_type:
+        default_bool = bool(prefilled) if prefilled is not None else False
+        value = st.checkbox(display_label, value=default_bool, key=widget_key)
+        _prefill_hint()
+        return value
+
+    # ── Date / DateTime ──
+    if "DATE" in col_type or "TIME" in col_type:
+        default_date = datetime.date.today()
+        if prefilled:
+            try:
+                if isinstance(prefilled, str):
+                    default_date = datetime.date.fromisoformat(prefilled[:10])
+            except ValueError:
+                pass
+        value = st.date_input(display_label, value=default_date, key=widget_key)
+        _prefill_hint()
+        return value
+
+    # ── Numeric ──
+    if any(t in col_type for t in ("INT", "FLOAT", "REAL", "NUMERIC", "DECIMAL", "DOUBLE")):
+        is_integer = "INT" in col_type
+        if is_integer:
+            default_num: int = 0
+            if prefilled is not None:
+                try:
+                    default_num = int(float(str(prefilled)))
+                except (ValueError, TypeError):
+                    default_num = 0
+            value = st.number_input(display_label, value=default_num, step=1, key=widget_key)
+        else:
+            default_flt: float = 0.0
+            if prefilled is not None:
+                try:
+                    default_flt = float(str(prefilled))
+                except (ValueError, TypeError):
+                    default_flt = 0.0
+            value = st.number_input(display_label, value=default_flt, step=0.01, key=widget_key)
+        _prefill_hint()
+        return value
+
+    # ── Default: text input ──
+    default_str = str(prefilled) if prefilled is not None else ""
+    value = st.text_input(display_label, value=default_str, key=widget_key)
+    _prefill_hint()
+    return value
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Main write form renderer
+# ─────────────────────────────────────────────────────────────────────────────
+def _render_write_form(form_spec: dict[str, Any], connection_uri: str) -> dict[str, Any] | str | None:
+    """Render the write data-entry form inside a styled card.
+
+    Returns:
+        dict  — collected form values when the user clicks Submit.
+        "cancelled" — when the user clicks Cancel.
+        None  — form is displayed but not yet submitted.
+    """
+    operation: str = form_spec.get("operation", "insert").upper()
+    target_table: str = form_spec.get("target_table", "Unknown Table")
+    fields: list[dict] = form_spec.get("fields", [])
+    where_clause: dict | None = form_spec.get("where_clause")
+
+    # ── For UPDATE: fetch existing row from DB and merge into prefilled_value ──
+    current_db_row: dict = {}
+    if operation == "UPDATE" and where_clause:
+        where_col = where_clause.get("column", "")
+        where_val = where_clause.get("value")
+        if where_col and where_val is not None:
+            current_db_row = fetch_current_row(target_table, where_col, where_val, connection_uri)
+
+    # Merge DB values into fields: DB row takes priority, LLM prefill is fallback
+    if current_db_row:
+        for field in fields:
+            col = field["column"]
+            if col in current_db_row:
+                # Always use the live DB value so user sees what's currently stored
+                field["prefilled_value"] = current_db_row[col]
+                field["_from_db"] = True   # marker for the hint label
+
+    visible_fields = [f for f in fields if not f.get("hidden", False)]
+
+    op_emoji = "➕" if operation == "INSERT" else "✏️"
+    op_label = "Insert New Record" if operation == "INSERT" else "Update Record"
+
+    st.markdown(
+        f"""
+        <div class="write-form-card">
+            <div class="write-form-header">
+                {op_emoji} {op_label}
+                <span class="write-form-table-badge">📋 {target_table}</span>
+            </div>
+            <div class="write-form-subtitle">
+                {"Fill in the details below. Fields marked with * are required." if operation == "INSERT"
+                 else f"Update the fields below. Filtering on: <strong>{where_clause['column'] if where_clause else 'N/A'} = {where_clause['value'] if where_clause else 'N/A'}</strong>"}
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    with st.form(key="write_data_form", clear_on_submit=False):
+        collected: dict[str, Any] = {}
+
+        # Render fields in 2-column layout for wide screens
+        cols = st.columns(2)
+        for idx, field in enumerate(visible_fields):
+            with cols[idx % 2]:
+                val = _widget_for_field(field, connection_uri, idx)
+                collected[field["column"]] = val
+
+        st.markdown('<hr class="write-form-divider">', unsafe_allow_html=True)
+
+        col_submit, col_cancel, _ = st.columns([1, 1, 3])
+        with col_submit:
+            submitted = st.form_submit_button(
+                f"{'➕ Insert' if operation == 'INSERT' else '✏️ Update'}",
+                type="primary",
+                use_container_width=True,
+            )
+        with col_cancel:
+            cancelled = st.form_submit_button(
+                "✖ Cancel",
+                type="secondary",
+                use_container_width=True,
+            )
+
+        if cancelled:
+            return "cancelled"
+
+        if submitted:
+            # Validate required fields
+            errors = []
+            for field in visible_fields:
+                if not field.get("nullable", True):
+                    val = collected.get(field["column"])
+                    if val is None or str(val).strip() == "":
+                        errors.append(f"**{field['label']}** is required.")
+            if errors:
+                for err in errors:
+                    st.error(err)
+                return None
+            return collected
+
+    return None
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Direct write execution (called after form submit, bypasses full graph)
+# ─────────────────────────────────────────────────────────────────────────────
+def _execute_write_from_form(
+    form_spec: dict[str, Any],
+    form_values: dict[str, Any],
+    connection_uri: str,
+    user_query: str,
+    db_schema_context: dict[str, Any],
+    schema_summary: str,
+    chat_session_id: str,
+) -> None:
+    """Execute the write operation from form values and render the result.
+
+    Calls write_executor_node directly with the collected form values.
+    Does NOT re-invoke the full LangGraph pipeline.
+    """
+    with st.chat_message("assistant"):
+        with st.status("Writing data...", expanded=True) as status:
+            st.write("⚡ Building and executing write statement...")
+
+            # Build a minimal state for the write executor
+            executor_state: GraphState = {
+                "user_query": user_query,
+                "connection_uri": connection_uri,
+                "db_schema_context": db_schema_context,
+                "schema_summary": schema_summary,
+                "write_form_spec": form_spec,
+                "write_form_values": form_values,
+                "write_pending": False,
+            }
+
+            result = write_executor_node(executor_state)
+            status.update(label="✅ Write complete!", state="complete", expanded=False)
+
+        final_response: str = result.get(
+            "final_response",
+            "✅ Record written successfully.",
+        )
+        error: str = result.get("error", "")
+        scenario_type = "write_success" if not error else "normal"
+
+        if error:
+            st.error(f"⚠️ {error}")
+            final_response = f"Write operation failed: {error}"
+            scenario_type = "normal"
+        else:
+            _render_result("write_success", final_response)
+
+    save_message(
+        session_id=chat_session_id,
+        role="assistant",
+        content=final_response,
+        scenario_type=scenario_type,
+        db_results=None,
+    )
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -118,16 +409,65 @@ def render_chat_interface() -> None:
         st.session_state.langfuse_session_id = str(uuid.uuid4())
 
     if "chat_session_id" not in st.session_state:
-        # Fallback: if sidebar didn't set it (e.g. page reload), use langfuse id
         init_chat_db()
         st.session_state.chat_session_id = st.session_state.langfuse_session_id
 
     chat_session_id: str = st.session_state.chat_session_id
 
-    # ── Connected → render persisted chat history (no raw blobs) ──
+    # ── Retrieve DB context ──
+    schema_context = st.session_state.get("db_schema_context", {})
+    schema_summary = st.session_state.get("schema_summary", "")
+    connection_uri = st.session_state.get("connection_uri", "")
+
+    # ── Connected → render persisted chat history ──
     _render_history(chat_session_id)
 
-    # ── Chat input ──
+    # ── Check for a pending write form ──
+    if st.session_state.get("write_pending"):
+        form_spec = st.session_state["write_form_spec"]
+        user_query = st.session_state.get("write_user_query", "")
+
+        form_result = _render_write_form(form_spec, connection_uri)
+
+        if form_result == "cancelled":
+            # Clear pending state and show info
+            st.session_state.pop("write_pending", None)
+            st.session_state.pop("write_form_spec", None)
+            st.session_state.pop("write_user_query", None)
+            with st.chat_message("assistant"):
+                st.info("✖️ Write operation cancelled. Feel free to ask another question!")
+            save_message(
+                session_id=chat_session_id,
+                role="assistant",
+                content="✖️ Write operation cancelled.",
+                scenario_type="normal",
+                db_results=None,
+            )
+            st.rerun()
+
+        elif form_result is not None and isinstance(form_result, dict):
+            # User submitted — execute and clear pending state
+            form_values = form_result
+            pending_spec = st.session_state.pop("write_form_spec")
+            st.session_state.pop("write_pending", None)
+            st.session_state.pop("write_user_query", None)
+
+            _execute_write_from_form(
+                form_spec=pending_spec,
+                form_values=form_values,
+                connection_uri=connection_uri,
+                user_query=user_query,
+                db_schema_context=schema_context,
+                schema_summary=schema_summary,
+                chat_session_id=chat_session_id,
+            )
+            st.rerun()
+
+        # While form is pending, block chat input
+        st.chat_input("Complete the form above to continue…", disabled=True)
+        return
+
+    # ── Normal chat input (no pending form) ──
     if prompt := st.chat_input("Ask a question about your data…"):
 
         # ── Display & persist user message ──
@@ -139,22 +479,17 @@ def render_chat_interface() -> None:
             content=prompt,
         )
 
-        # ── Retrieve context from session state ──
-        schema_context = st.session_state.get("db_schema_context", {})
-        schema_summary = st.session_state.get("schema_summary", "")
-        connection_uri = st.session_state.get("connection_uri", "")
-
         # ── Invoke the LangGraph pipeline with live status ──
         with st.chat_message("assistant"):
             with st.status("Processing query...", expanded=True) as status:
                 st.write("🛡️ Running guardrail check...")
+                st.write("🎯 Classifying intent...")
                 st.write("📝 Planning query...")
-                st.write("🔍 Analyzing schema & generating SQL...")
-                st.write("✅ Validating SQL safety...")
-                st.write("⚡ Executing query...")
+                st.write("🔍 Analyzing schema & generating SQL or form spec...")
+                st.write("✅ Validating & executing...")
                 st.write("🗣️ Formatting response...")
 
-                # ── Build LangGraph config with Langfuse callbacks + metadata ──
+                # ── Build LangGraph config with Langfuse callbacks ──
                 graph_config: dict = {}
                 langfuse_handler = get_langfuse_handler()
                 if langfuse_handler:
@@ -167,12 +502,11 @@ def render_chat_interface() -> None:
                         },
                     }
 
-                # Invoke the graph — schema_summary enables dynamic context injection
                 result = graph_app.invoke(
                     {
                         "user_query": prompt,
                         "db_schema_context": schema_context,
-                        "schema_summary": schema_summary,   # Task 3
+                        "schema_summary": schema_summary,
                         "connection_uri": connection_uri,
                     },
                     config=graph_config,
@@ -180,25 +514,43 @@ def render_chat_interface() -> None:
 
                 status.update(label="✅ Query processed!", state="complete", expanded=False)
 
-            # ── Extract results ──
-            final_response: str = result.get("final_response", "No response generated.")
-            scenario_type: str = result.get("scenario_type", "normal")
-            db_results: list | None = result.get("db_results")
+                # ── Check for write form spec ──
+                if result.get("write_pending") and result.get("write_form_spec"):
+                    # Save pending state — render form on next rerun
+                    st.session_state["write_pending"] = True
+                    st.session_state["write_form_spec"] = result["write_form_spec"]
+                    st.session_state["write_user_query"] = prompt
 
-            # Build a compact preview (≤ 10 rows) for rendering & storage.
-            # NEVER pass the full db_results blob to the renderer or persistence layer.
-            table_preview: list | None = (
-                db_results[:10] if db_results else None
-            )
+                    # Show a brief "form incoming" message in the chat bubble
+                    st.info(
+                        "✍️ **Write operation detected!** "
+                        "Please fill in the details in the form below."
+                    )
+                    # Persist a placeholder message
+                    save_message(
+                        session_id=chat_session_id,
+                        role="assistant",
+                        content="✍️ Write operation form presented to user.",
+                        scenario_type="write",
+                        db_results=None,
+                    )
+                    st.rerun()
+                    return
 
-            # ── Render the current response ──
-            _render_result(scenario_type, final_response, table_preview)
+                # ── Normal READ response ──
+                final_response: str = result.get("final_response", "No response generated.")
+                scenario_type: str = result.get("scenario_type", "normal")
+                db_results: list | None = result.get("db_results")
+                chart_config: dict | None = result.get("chart_config")
 
-        # ── Persist assistant message (compact preview only, NOT full db_results) ──
+                table_preview: list | None = db_results[:10] if db_results else None
+                _render_result(scenario_type, final_response, table_preview, chart_config)
+
+        # ── Persist assistant message ──
         save_message(
             session_id=chat_session_id,
             role="assistant",
-            content=final_response,
-            scenario_type=scenario_type,
-            db_results=table_preview,   # already trimmed to ≤ 10 rows
+            content=result.get("final_response", ""),
+            scenario_type=result.get("scenario_type", "normal"),
+            db_results=table_preview if db_results else None,
         )

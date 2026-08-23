@@ -41,54 +41,81 @@ def speaker_node(state: GraphState) -> dict[str, Any]:
 
     error: str = state.get("error", "")
     user_query: str = state.get("user_query", "")
+    scenario_type: str = state.get("scenario_type", "normal")
+    chart_config: dict | None = state.get("chart_config")
 
-    llm = get_llm_client(persona="speaker")
+    llm, fallback_engaged_speaker = get_llm_client(persona="speaker")
     structured_llm = llm.with_structured_output(SpeakerOutput)
 
     # ── 1. Error flow ──
     if error:
         logger.info("Speaker: Rendering error response via LLM.")
+        prompt_text = SPEAKER_ERROR_PROMPT.format(
+            user_query=user_query,
+            error=error,
+        )
         try:
-            prompt_text: str = SPEAKER_ERROR_PROMPT.format(
-                user_query=user_query,
-                error=error,
-            )
             result: SpeakerOutput = structured_llm.invoke(
                 [HumanMessage(content=prompt_text)],
             )
-            return {"final_response": result.response}
+            resp_text = result.response
         except Exception as exc:
-            logger.error("Speaker LLM error-path failed: %s", exc)
-            return {
-                "final_response": (
+            logger.warning("Speaker structured LLM error-path failed (%s) — trying direct invocation.", exc)
+            try:
+                raw_res = llm.invoke([HumanMessage(content=prompt_text)])
+                resp_text = raw_res.content.strip()
+            except Exception as raw_exc:
+                logger.error("Speaker direct invocation also failed: %s", raw_exc)
+                resp_text = (
                     f"⚠️ I was unable to process your query. Reason: {error}. "
                     "Please rephrase your question or try again."
                 )
-            }
+
+        return {
+            "final_response": resp_text,
+            "scenario_type": scenario_type,
+            "chart_config": chart_config,
+            "fallback_engaged": fallback_engaged_speaker,
+        }
 
     # ── 2. Pre-set response (guardrail out-of-scope) ──
     existing_response: str = state.get("final_response", "")
     if existing_response:
         logger.info("Speaker: Using pre-set response (guardrail/out-of-scope).")
-        return {"final_response": existing_response}
+        return {
+            "final_response": existing_response,
+            "scenario_type": "out_of_scope",
+            "chart_config": chart_config,
+            "fallback_engaged": fallback_engaged_speaker,
+        }
 
     # ── 3. Normal flow — summarise db_results ──
     db_results: list[dict[str, Any]] = state.get("db_results", [])
+    prompt_text = SPEAKER_PROMPT.format(
+        user_query=user_query,
+        db_results=json.dumps(db_results[:50], indent=2, default=str),
+    )
 
     try:
-        prompt_text = SPEAKER_PROMPT.format(
-            user_query=user_query,
-            db_results=json.dumps(db_results[:50], indent=2, default=str),
-        )
         result = structured_llm.invoke(
             [HumanMessage(content=prompt_text)],
         )
-        return {"final_response": result.response}
+        resp_text = result.response
     except Exception as exc:
-        logger.error("Speaker LLM normal-path failed: %s", exc)
-        return {
-            "final_response": (
+        logger.warning("Speaker structured LLM normal-path failed (%s) — trying direct invocation.", exc)
+        try:
+            raw_res = llm.invoke([HumanMessage(content=prompt_text)])
+            resp_text = raw_res.content.strip()
+        except Exception as raw_exc:
+            logger.error("Speaker direct invocation also failed: %s", raw_exc)
+            resp_text = (
                 f"Based on your query, here are the results: {db_results[:20]}. "
                 "Let me know if you'd like to explore this further!"
             )
-        }
+
+    return {
+        "final_response": resp_text,
+        "scenario_type": scenario_type,
+        "chart_config": chart_config,
+        "fallback_engaged": fallback_engaged_speaker,
+    }

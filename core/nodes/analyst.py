@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from typing import Any
 
 from langchain_core.messages import HumanMessage
@@ -26,6 +27,41 @@ from core.prompts.analyst_prompts import ANALYST_PROMPT
 from models.state import GraphState
 
 logger = logging.getLogger(__name__)
+
+
+def _extract_sql_from_response(raw_text: str) -> str:
+    """Extract clean SQL from model output, handling fences, preamble, and think tags."""
+    text = raw_text.strip()
+
+    # Strip <think>...</think> tags if emitted by reasoning models
+    text = re.sub(r"<think>[\s\S]*?</think>", "", text).strip()
+
+    # Extract SQL if wrapped in markdown code blocks: ```sql ... ```
+    block_match = re.search(r"```(?:sql)?\s*([\s\S]*?)\s*```", text, re.IGNORECASE)
+    if block_match:
+        text = block_match.group(1).strip()
+
+    # If there's leading commentary before a SELECT / WITH query, extract from the query start
+    stmt_match = re.search(
+        r"\b(WITH\s+[\s\S]*?SELECT\s+[\s\S]*|SELECT\s+[\s\S]*)", text, re.IGNORECASE
+    )
+    if stmt_match:
+        text = stmt_match.group(1).strip()
+
+    # Remove any stray backticks or whitespace
+    text = text.replace("```", "").strip()
+    return text
+
+
+def _ensure_case_sensitive_table_quotes(sql: str, table_names: list[str]) -> str:
+    """Quote table names that contain uppercase characters to preserve case in PostgreSQL."""
+    res = sql
+    for tbl in table_names:
+        # If the table has uppercase letters and is not already double-quoted
+        if any(c.isupper() for c in tbl):
+            pattern = rf'(?<![\"\'])\b{re.escape(tbl)}\b(?![\"\'])'
+            res = re.sub(pattern, f'"{tbl}"', res)
+    return res
 
 
 def _extract_relevant_schema(
@@ -111,21 +147,37 @@ def analyst_node(state: GraphState) -> dict[str, Any]:
     )
 
     # ── Invoke LLM (callbacks propagated from graph config) ──
-    llm = get_llm_client(persona="analyst")
+    llm, fallback_engaged_analyst = get_llm_client(persona="analyst")
 
     try:
         response = llm.invoke([HumanMessage(content=prompt_text)])
-        generated_sql: str = response.content.strip()
-
-        # Strip markdown code fences if the LLM added them despite instructions
-        if generated_sql.startswith("```"):
-            lines = generated_sql.split("\n")
-            lines = [ln for ln in lines if not ln.strip().startswith("```")]
-            generated_sql = "\n".join(lines).strip()
-
+        raw_output: str = response.content.strip()
     except Exception as exc:
-        logger.error("Analyst LLM call failed: %s", exc)
-        generated_sql = ""
+        logger.warning("Analyst primary LLM call failed (%s) — attempting fallback model.", exc)
+        try:
+            from config.llm_config import _REGISTRY, _build_client
+
+            spec = _REGISTRY["analyst"]
+            fallback_client = _build_client(
+                spec.fallback,
+                temperature=spec.temperature,
+                max_tokens=spec.max_tokens,
+                callbacks=[],
+            )
+            response = fallback_client.invoke([HumanMessage(content=prompt_text)])
+            raw_output = response.content.strip()
+            fallback_engaged_analyst = True
+            logger.info("Analyst fallback model '%s' succeeded!", spec.fallback)
+        except Exception as fb_exc:
+            logger.error("Analyst fallback LLM call also failed: %s", fb_exc)
+            raw_output = ""
+
+    generated_sql: str = _extract_sql_from_response(raw_output) if raw_output else ""
+
+    # Ensure case-sensitive table names are properly double-quoted for PostgreSQL
+    if generated_sql:
+        all_tables: list[str] = list(full_schema.keys())
+        generated_sql = _ensure_case_sensitive_table_quotes(generated_sql, all_tables)
 
     logger.info("Analyst: Generated SQL — %s", generated_sql)
-    return {"generated_sql": generated_sql}
+    return {"generated_sql": generated_sql, "fallback_engaged": fallback_engaged_analyst}

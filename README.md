@@ -52,13 +52,25 @@ START → Guardrail →(in_scope)→ Planner → Analyst → Validator →(valid
 | Node | Role | LLM? |
 |------|------|------|
 | **Guardrail** | Scope-checks the user query — routes to Planner (in-scope) or Speaker (out-of-scope) | ✅ Groq (temp=0.0) |
-| **Planner** | Identifies relevant tables, reasoning, and required JOIN clauses | ✅ Groq (temp=0.0) |
-| **Analyst** | Generates the SQL query from the planner's output and schema context | ✅ Groq (temp=0.0) |
+| **Planner** | Identifies relevant tables, reasoning, and required JOIN clauses | ✅ Groq (temp=0.4) |
+| **Analyst** | Generates the SQL query from the planner's output and schema context | ✅ Groq (temp=0.1) |
 | **Validator** | Safety gate — blocks dangerous SQL (DROP/DELETE/UPDATE/ALTER/TRUNCATE/CREATE/INSERT) | ❌ Deterministic |
 | **Executor** | Runs the validated SQL against the live database via SQLAlchemy | ❌ SQLAlchemy |
-| **Speaker** | Produces a conversational, human-readable final response | ✅ Groq (temp=0.4) |
+| **Speaker** | Produces a conversational, human-readable final response | ✅ Groq (temp=0.7) |
 
 > For full technical details, see [ARCHITECTURE.md](ARCHITECTURE.md).
+
+### Models
+
+| Role | Primary | Fallback |
+|------|---------|----------|
+| Guardrail and intent classifier | `openai/gpt-oss-20b` | `openai/gpt-oss-safeguard-20b` |
+| Planner | `qwen/qwen3.8-27b` | `openai/gpt-oss-120b` |
+| Analyst and write-form builder | `openai/gpt-oss-120b` | `qwen/qwen3.8-27b` |
+| Speaker and write confirmation | `openai/gpt-oss-20b` | `openai/gpt-oss-120b` |
+| Table descriptions | `openai/gpt-oss-20b` | `openai/gpt-oss-120b` |
+
+The registry is in [config/llm_config.py](config/llm_config.py); the reasoning behind each choice is in [MODELS.md](MODELS.md). A fallback is used when the primary fails a one-time health check.
 
 ---
 
@@ -200,7 +212,6 @@ cp .env.example .env
 | Variable | Description | Required |
 |----------|-------------|----------|
 | `GROQ_API_KEY` | API key for the Groq LLM provider | ✅ Yes |
-| `GROQ_MODEL_NAME` | Groq model name (default: `llama-3.3-70b-versatile`) | ❌ Optional |
 | `LANGFUSE_PUBLIC_KEY` | Langfuse public key for tracing | ❌ Optional (tracing disabled if missing) |
 | `LANGFUSE_SECRET_KEY` | Langfuse secret key for tracing | ❌ Optional (tracing disabled if missing) |
 | `LANGFUSE_BASE_URL` | Langfuse host URL (default: `https://us.cloud.langfuse.com`) | ❌ Optional |

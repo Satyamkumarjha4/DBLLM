@@ -1,8 +1,8 @@
 # DBLLM — Model Registry
 
 > This document tracks all LLM models used in the DBLLM pipeline, their roles, and configuration.
-> **Status:** Updated 2026-08-23 after the QA-driven registry fix — all five active personas verified working via `scripts/verify_llm_personas.py` (8/8 probes passed).
-> Every model below is confirmed present in the configured Groq account's catalog.
+> **Status:** Updated 2026-12-03: `qwen/qwen3.6-27b` and `groq/compound-mini` had left the account's catalog. The primary models were checked with one join question and one chart question end to end; the fallbacks were not exercised.
+> Every active model below was listed in the account's catalog on that date.
 
 ---
 
@@ -11,19 +11,17 @@
 | Model Name                          | Fallback                        | Provider | Node / Purpose               | Temperature | Max Tokens | Reasoning Effort | Notes                                                              |
 |-------------------------------------|---------------------------------|----------|------------------------------|-------------|------------|------------------|--------------------------------------------------------------------|
 | openai/gpt-oss-20b                  | openai/gpt-oss-safeguard-20b    | Groq     | Guardrail                    | 0.0         | 300        | low              | Instruction-following classifier; exact IN_SCOPE/OUT_OF_SCOPE label |
-| qwen/qwen3.6-27b                    | groq/compound-mini              | Groq     | Planner                      | 0.4         | 2048       | —                | Structured output (PlannerOutput); correct table subsetting        |
-| openai/gpt-oss-120b                 | qwen/qwen3.6-27b                | Groq     | Analyst                      | 0.1         | 4096       | —                | Strongest SQL generation; verified correct JOIN/GROUP BY output   |
-| openai/gpt-oss-20b                  | qwen/qwen3.6-27b                | Groq     | Speaker                      | 0.7         | 1024       | low              | Conversational prose via SpeakerOutput structured output           |
-| openai/gpt-oss-20b                  | groq/compound-mini              | Groq     | Init (Table Descriptions)    | 0.2         | 1024       | low              | Fast one-sentence descriptions, batched 5-at-a-time               |
-| groq/compound                       | llama-3.3-70b-versatile *        | Groq     | Summarization Middleware *(future)* | 0.3  | 1024       | —                | Not yet implemented (`middleware/` reserved)                       |
-| groq/compound                       | llama-3.3-70b-versatile *        | Groq     | Query Validation Middleware *(future)* | 0.0 | 256        | —                | Not yet implemented                                                |
-| openai/gpt-oss-20b                  | groq/compound-mini              | Groq     | Human-in-the-Loop *(future)* | 0.5         | 512        | —                | Not yet implemented                                                |
-
-\* `llama-3.3-70b-versatile` is **not available** on the current Groq account — see "Retired Models" below. These future-phase fallbacks must be re-pointed (e.g. to `qwen/qwen3.6-27b`) when the middleware is implemented.
+| qwen/qwen3.8-27b | openai/gpt-oss-120b | Groq     | Planner                      | 0.4         | 2048       | —                | Structured output (PlannerOutput); correct table subsetting        |
+| openai/gpt-oss-120b                 | qwen/qwen3.8-27b | Groq     | Analyst                      | 0.1         | 1024 | —                | Strongest SQL generation; verified correct JOIN/GROUP BY output   |
+| openai/gpt-oss-20b                  | openai/gpt-oss-120b | Groq     | Speaker                      | 0.7         | 1024       | low              | Conversational prose via SpeakerOutput structured output           |
+| openai/gpt-oss-20b                  | openai/gpt-oss-120b | Groq     | Init (Table Descriptions)    | 0.2         | 1024       | low              | Fast one-sentence descriptions, batched 5-at-a-time               |
+| to be chosen | to be chosen | Groq     | Summarization Middleware *(future)* | 0.3  | 1024       | —                | Not yet implemented (`middleware/` reserved)                       |
+| to be chosen | to be chosen | Groq     | Query Validation Middleware *(future)* | 0.0 | 256        | —                | Not yet implemented                                                |
+| openai/gpt-oss-20b                  | openai/gpt-oss-120b | Groq     | Human-in-the-Loop *(future)* | 0.5         | 512        | —                | Not yet implemented                                                |
 
 ---
 
-## Retired Models (removed 2026-08-23)
+## Retired Models
 
 | Model | Was used for | Why removed |
 |-------|--------------|-------------|
@@ -31,6 +29,8 @@
 | `meta-llama/llama-prompt-guard-2-22m` | Guardrail | Fine-tuned prompt-injection **classifier that ignores instruction prompts** — live probe returned a raw probability string (`'0.0037…'`) instead of `IN_SCOPE`/`OUT_OF_SCOPE`, so the out-of-scope rejection never fired. `openai/gpt-oss-safeguard-20b` remains available as the guardrail fallback. |
 | `qwen/qwen3-32b` | Planner | Removed from the Groq catalog (404 `model_not_found` on every call). Replaced by `qwen/qwen3.6-27b`. |
 | `llama-3.3-70b-versatile` | Init / fallbacks | No longer present in the account's catalog (404 `model_not_found`). Replaced by `openai/gpt-oss-20b` / `qwen/qwen3.6-27b`. |
+| `qwen/qwen3.6-27b` | Planner / fallbacks | No longer in the account's catalog (404). Replaced by `qwen/qwen3.8-27b` (2026-12-03). |
+| `groq/compound-mini` | Fallbacks | No longer in the account's catalog (404). Replaced by `openai/gpt-oss-120b` (2026-12-03). |
 
 ---
 
@@ -59,7 +59,7 @@ This closes the defect where `ChatGroq(...)` construction never validated model 
 | Token cost priority        | Very low (20B)     | Medium (27B)         | High, justified (120B) | Low (20B)          | Low (20B)            |
 | Reasoning depth            | Minimal (`low`)    | Moderate             | Deep                 | Minimal (`low`)      | Minimal (`low`)      |
 
-Measured single-call latencies from the 2026-08-23 probe run: guardrail ≈ 0.4s, planner ≈ 1.7s, analyst ≈ 1.0s, speaker ≈ 0.3–0.5s, init ≈ 0.5s.
+Measured single-call latencies from the 2026-08-23 probe run (the planner was then `qwen/qwen3.6-27b`): guardrail ≈ 0.4s, planner ≈ 1.7s, analyst ≈ 1.0s, speaker ≈ 0.3–0.5s, init ≈ 0.5s.
 
 ---
 
@@ -71,30 +71,30 @@ Measured single-call latencies from the 2026-08-23 probe run: guardrail ≈ 0.4s
 - **Config:** Temperature `0.0`, max tokens `300`, reasoning effort `low`. Runs first on every query — cheap and fast keeps total pipeline latency in check.
 
 ### Planner Node
-- **Model:** `qwen/qwen3.6-27b` · **Fallback:** `groq/compound-mini`
+- **Model:** `qwen/qwen3.8-27b` · **Fallback:** `openai/gpt-oss-120b`
 - **Why:** Strong structured-output support for `PlannerOutput`; correctly selects table subsets (e.g. only `projects` for a single-table question) and emits JOIN clauses.
 - **Config:** Temperature `0.4`, max tokens `2048`.
 
 ### Analyst Node
-- **Model:** `openai/gpt-oss-120b` · **Fallback:** `qwen/qwen3.6-27b`
+- **Model:** `openai/gpt-oss-120b` · **Fallback:** `qwen/qwen3.8-27b`
 - **Why:** The deepest reasoner in the registry at the only node where quality outweighs latency. Verified generating correct multi-table `LEFT JOIN + GROUP BY` SQL from natural language.
-- **Config:** Temperature `0.1`, max tokens `4096`.
+- **Config:** Temperature `0.1`, max tokens `1024`.
 
 ### Speaker Node
-- **Model:** `openai/gpt-oss-20b` · **Fallback:** `qwen/qwen3.6-27b`
+- **Model:** `openai/gpt-oss-20b` · **Fallback:** `openai/gpt-oss-120b`
 - **Why:** Produces fluent conversational markdown (bullets, bold labels) from `db_results` via `SpeakerOutput`, on both the normal and error paths.
 - **Config:** Temperature `0.7`, max tokens `1024`, reasoning effort `low`.
 
 ### Init (Table Description Generator)
-- **Model:** `openai/gpt-oss-20b` · **Fallback:** `groq/compound-mini`
+- **Model:** `openai/gpt-oss-20b` · **Fallback:** `openai/gpt-oss-120b`
 - **Why:** Accurate one-sentence table descriptions at low cost; descriptions are fetched concurrently in batches of 5, so per-call speed matters more than depth.
 - **Config:** Temperature `0.2`, max tokens `1024`, reasoning effort `low`. Runs once per connection; output cached in `db_schema_context` / `schema_summary`.
 
 ### Summarization Middleware *(future)*
-- **Model:** `groq/compound` — re-validate availability when implemented.
+- **Model:** to be chosen from the account's catalog when implemented.
 
 ### Query Validation Middleware *(future)*
-- **Model:** `groq/compound` — re-validate availability when implemented.
+- **Model:** to be chosen from the account's catalog when implemented.
 
 ### Human-in-the-Loop Node *(future)*
 - **Model:** `openai/gpt-oss-20b` — available; confirmation/clarification prompts.

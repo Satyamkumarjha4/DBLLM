@@ -19,10 +19,10 @@ Langfuse callbacks are attached to every returned client via
 
 Model registry (source of truth: MODELS.md):
   • guardrail → openai/gpt-oss-20b           (fallback: openai/gpt-oss-safeguard-20b)
-  • planner   → qwen/qwen3.6-27b             (fallback: groq/compound-mini)
-  • analyst   → openai/gpt-oss-120b          (fallback: qwen/qwen3.6-27b)
-  • speaker   → openai/gpt-oss-20b           (fallback: qwen/qwen3.6-27b)
-  • init      → openai/gpt-oss-20b           (fallback: groq/compound-mini)
+  • planner   → qwen/qwen3.8-27b             (fallback: openai/gpt-oss-120b)
+  • analyst   → openai/gpt-oss-120b          (fallback: qwen/qwen3.8-27b)
+  • speaker   → openai/gpt-oss-20b           (fallback: openai/gpt-oss-120b)
+  • init      → openai/gpt-oss-20b           (fallback: openai/gpt-oss-120b)
 """
 
 from __future__ import annotations
@@ -64,27 +64,27 @@ _REGISTRY: dict[str, _ModelSpec] = {
         reasoning_effort="low",
     ),
     "planner": _ModelSpec(
-        primary="qwen/qwen3.6-27b",
-        fallback="groq/compound-mini",
+        primary="qwen/qwen3.8-27b",
+        fallback="openai/gpt-oss-120b",
         temperature=0.4,
         max_tokens=2048,
     ),
     "analyst": _ModelSpec(
         primary="openai/gpt-oss-120b",
-        fallback="qwen/qwen3.6-27b",
+        fallback="qwen/qwen3.8-27b",
         temperature=0.1,
         max_tokens=1024,
     ),
     "speaker": _ModelSpec(
         primary="openai/gpt-oss-20b",
-        fallback="qwen/qwen3.6-27b",
+        fallback="openai/gpt-oss-120b",
         temperature=0.7,
         max_tokens=1024,
         reasoning_effort="low",
     ),
     "init": _ModelSpec(
         primary="openai/gpt-oss-20b",
-        fallback="groq/compound-mini",
+        fallback="openai/gpt-oss-120b",
         temperature=0.2,
         max_tokens=1024,
         reasoning_effort="low",
